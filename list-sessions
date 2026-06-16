@@ -1,0 +1,402 @@
+#!/usr/bin/env python3
+"""list-sessions - print a table of Claude Code sessions on demand.
+
+Claude Code stores each session as an <id>.jsonl transcript under
+    $CLAUDE_CONFIG_DIR/projects/<encoded-cwd>/      (default: ~/.claude/projects)
+where <encoded-cwd> is the launch directory with every non-alphanumeric
+character replaced by '-' (so /workspaces/rtl_scout -> -workspaces-rtl-scout).
+There is no separate index file; this script just scans those transcripts.
+
+Usage:
+    list-sessions                # sessions for the project matching the current dir
+    list-sessions -a | --all     # every project under ~/.claude/projects
+    list-sessions <project>      # a project folder name (e.g. -workspaces-rtl-scout)
+                                 #   or a path whose project key is resolved for you
+    list-sessions -f | --full    # show full session ids (for copy/paste into --resume)
+    list-sessions -r | --recap   # add a recap line: active span, idle time, last prompt
+    list-sessions -i | --interactive  # TUI: arrow through sessions, preview recent prompts
+    list-sessions -h | --help    # this help
+
+Interactive mode: ↑/↓ (or j/k) to move, PgUp/PgDn, g/G for top/bottom, q to quit.
+Press Enter to pick a session -- the resume command is printed to stdout, so:
+    eval "$(list-sessions -i)"     # browse, hit Enter, drop straight into the session
+Combine with --all to browse every project at once (rows are tagged by project,
+and the printed command cd's into the right directory before resuming).
+
+Note: the recap is a cheap, deterministic "where you left off" (timestamps + last
+prompt). It is NOT Claude Code's AI-generated resume recap -- that one is produced
+live by the model on resume and is not stored on disk anywhere to read back.
+
+Rows are sorted most-recent-activity first. Resume one with:
+    claude --resume <session-id>
+"""
+import json
+import os
+import re
+import shlex
+import sys
+from collections import deque
+from datetime import datetime, timezone
+from pathlib import Path
+
+ROOT = Path(os.environ.get("CLAUDE_CONFIG_DIR") or (Path.home() / ".claude")) / "projects"
+
+
+def encode(path: str) -> str:
+    """Replicate Claude Code's cwd -> project-folder encoding."""
+    return re.sub(r"[^a-zA-Z0-9]", "-", str(Path(path).resolve()))
+
+
+def parse(jsonl: Path, keep_prompts: int = 0):
+    first_ts = last_ts = title = summary = ai_title = last_user = cwd = None
+    prompts = deque(maxlen=keep_prompts) if keep_prompts else None
+    n = 0
+    try:
+        with jsonl.open(encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                n += 1
+                try:
+                    o = json.loads(line)
+                except Exception:
+                    continue
+                # The picker's label: an AI-generated title, stored as ai-title
+                # lines and refreshed over time -- keep the last one seen.
+                if o.get("type") == "ai-title" and o.get("aiTitle"):
+                    ai_title = o.get("aiTitle")
+                if o.get("type") == "summary" and not summary:
+                    summary = o.get("summary")
+                if o.get("cwd"):
+                    cwd = o.get("cwd")  # keep the most recent working dir seen
+                ts = o.get("timestamp")
+                if ts:
+                    if first_ts is None:
+                        first_ts = ts
+                    last_ts = ts
+                if o.get("type") == "user":
+                    c = (o.get("message") or {}).get("content")
+                    if isinstance(c, str):
+                        t = c
+                    elif isinstance(c, list):
+                        t = " ".join(
+                            x.get("text", "")
+                            for x in c
+                            if isinstance(x, dict) and x.get("type") == "text"
+                        )
+                    else:
+                        t = ""
+                    t = " ".join(t.split())
+                    low = t.lower()
+                    if (
+                        t
+                        and not t.startswith("<")
+                        and "tool_result" not in low
+                        and "caveat" not in low
+                        and "local-command" not in low
+                        and "stdout" not in low
+                    ):
+                        if title is None:
+                            title = t[:80]
+                        last_user = t  # the most recent real prompt = "where you left off"
+                        if prompts is not None:
+                            prompts.append(t)
+    except OSError:
+        return None
+    return {
+        "first": first_ts,
+        "last": last_ts,
+        "n": n,
+        # Match what `claude --resume` shows: ai-title first, then any summary,
+        # then the first user message as a last resort.
+        "title": ai_title or summary or title or "(no text)",
+        "last_prompt": last_user,
+        "prompts": list(prompts) if prompts is not None else [],
+        "cwd": cwd,
+    }
+
+
+def _parse_ts(ts):
+    if not ts:
+        return None
+    try:
+        return datetime.fromisoformat(ts.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def _human(seconds):
+    s = int(max(0, seconds))
+    if s < 60:
+        return f"{s}s"
+    m, s = divmod(s, 60)
+    if m < 60:
+        return f"{m}m"
+    h, m = divmod(m, 60)
+    if h < 24:
+        return f"{h}h{m:02d}m" if m else f"{h}h"
+    d, h = divmod(h, 24)
+    return f"{d}d{h}h" if h else f"{d}d"
+
+
+def _short_cwd(c):
+    if not c:
+        return "?"
+    home = os.path.expanduser("~")
+    return "~" + c[len(home):] if c.startswith(home) else c
+
+
+def list_project(pdir: Path, full_id: bool, recap: bool = False) -> int:
+    rows = []
+    for f in pdir.glob("*.jsonl"):
+        meta = parse(f)
+        if not meta:
+            continue
+        meta["id"] = f.stem
+        rows.append(meta)
+    rows.sort(key=lambda m: m["last"] or "", reverse=True)
+    idw = 36 if full_id else 9
+    tw = 42  # title column width (working dir follows, variable-length, at line end)
+    now = datetime.now(timezone.utc)
+    print(f"  {pdir.name}   ({len(rows)} sessions)")
+    print(
+        f"  {'last activity':19}  {'started':10}  {'session id':{idw}} "
+        f"{'lines':>6}  {'title':{tw}}  working dir"
+    )
+    print("  " + "-" * (19 + 2 + 10 + 2 + idw + 1 + 6 + 2 + tw + 2 + 24))
+    for m in rows:
+        sid = m["id"] if full_id else m["id"][:8] + "…"
+        print(
+            f"  {(m['last'] or '')[:19]:19}  {(m['first'] or '')[:10]:10}  "
+            f"{sid:{idw}} {m['n']:6d}  {m['title'][:tw]:{tw}}  {_short_cwd(m.get('cwd'))}"
+        )
+        if recap:
+            a, b = _parse_ts(m["first"]), _parse_ts(m["last"])
+            span = _human((b - a).total_seconds()) if a and b else "?"
+            idle = _human((now - b).total_seconds()) if b else "?"
+            lp = m.get("last_prompt") or "—"
+            print(f"      ↳ active {span} · idle {idle} · last: {lp[:80]}")
+    return len(rows)
+
+
+def collect(pdir: Path, keep_prompts: int = 0):
+    """Scan a project dir once and return enriched, sorted session metas."""
+    now = datetime.now(timezone.utc)
+    metas = []
+    for f in pdir.glob("*.jsonl"):
+        m = parse(f, keep_prompts=keep_prompts)
+        if not m:
+            continue
+        m["id"] = f.stem
+        m["project"] = pdir.name
+        a, b = _parse_ts(m["first"]), _parse_ts(m["last"])
+        m["_span"] = _human((b - a).total_seconds()) if a and b else "?"
+        m["_idle"] = _human((now - b).total_seconds()) if b else "?"
+        metas.append(m)
+    metas.sort(key=lambda m: m["last"] or "", reverse=True)
+    return metas
+
+
+def run_interactive(metas, multi_project=False):
+    """Curses browser: arrow through sessions; preview recent prompts below.
+
+    Returns the chosen meta (Enter) or None (quit). When multi_project is set,
+    each row is tagged with its project so cross-project lists stay legible.
+    """
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        print("interactive mode needs a terminal (a TTY).", file=sys.stderr)
+        return None
+    import curses
+    import textwrap
+
+    def draw(stdscr):
+        curses.curs_set(0)
+        try:
+            curses.use_default_colors()
+            curses.init_pair(1, curses.COLOR_BLACK, curses.COLOR_CYAN)
+            curses.init_pair(2, curses.COLOR_CYAN, -1)
+            sel_attr = curses.color_pair(1) | curses.A_BOLD
+            bar_attr = curses.color_pair(2) | curses.A_REVERSE
+        except curses.error:
+            sel_attr = curses.A_REVERSE
+            bar_attr = curses.A_REVERSE
+
+        sel, top = 0, 0
+        while True:
+            stdscr.erase()
+            H, W = stdscr.getmaxyx()
+            if H < 8 or W < 40:
+                stdscr.addstr(0, 0, "terminal too small"[: W - 1])
+                stdscr.refresh()
+                if stdscr.getch() in (ord("q"), 27):
+                    return None
+                continue
+
+            stdscr.addstr(
+                0, 0,
+                " list-sessions  ·  ↑/↓ j/k move · PgUp/PgDn · Enter resume · q quit ".ljust(W - 1)[: W - 1],
+                bar_attr,
+            )
+            list_h = min(len(metas), max(3, (H - 4) // 2))
+            sel = max(0, min(sel, len(metas) - 1))
+            if sel < top:
+                top = sel
+            if sel >= top + list_h:
+                top = sel - list_h + 1
+
+            for i in range(list_h):
+                idx = top + i
+                if idx >= len(metas):
+                    break
+                m = metas[idx]
+                prefix = f"{(m['last'] or '')[:16]:16}  {m['_idle']:>6} idle  {m['id'][:8]}  "
+                cwd = _short_cwd(m.get("cwd"))
+                budget = max(10, (W - 2) - len(prefix))
+                cwd_w = min(len(cwd), max(12, budget // 2))
+                title_w = max(6, budget - cwd_w - 2)
+                title = m["title"][:title_w].ljust(title_w)
+                row = prefix + title + "  " + cwd[-cwd_w:]  # path tail = the distinguishing part
+                stdscr.addstr(1 + i, 0, (" " + row).ljust(W - 1)[: W - 1],
+                              sel_attr if idx == sel else curses.A_NORMAL)
+
+            seprow = 1 + list_h
+            m = metas[sel]
+            cwdtxt = f"  ·  {m['cwd']}" if m.get("cwd") else ""
+            stdscr.addstr(
+                seprow, 0,
+                f" recent prompts  ·  {m['id']}  ·  {m['n']} lines · active {m['_span']} · idle {m['_idle']}{cwdtxt} ".ljust(W - 1)[: W - 1],
+                bar_attr,
+            )
+
+            detail_top = seprow + 1
+            detail_h = H - detail_top - 1
+            wrapped = []
+            prompts = m["prompts"]
+            for j, p in enumerate(prompts):
+                newest = j == len(prompts) - 1
+                lead = "▶ " if newest else "· "
+                segs = textwrap.wrap(p, W - 4) or [""]
+                for li, seg in enumerate(segs):
+                    wrapped.append((lead if li == 0 else "  ") + seg)
+                wrapped.append("")
+            if not wrapped:
+                wrapped = ["(no prompts found in this session)"]
+            view = wrapped[-detail_h:] if len(wrapped) > detail_h else wrapped
+            for i, ln in enumerate(view):
+                attr = curses.A_BOLD if ln.startswith("▶") else curses.A_NORMAL
+                stdscr.addstr(detail_top + i, 0, (" " + ln)[: W - 1], attr)
+
+            stdscr.addstr(H - 1, 0, f" {sel + 1}/{len(metas)}   resume: claude --resume {m['id']} "[: W - 1])
+            stdscr.refresh()
+
+            k = stdscr.getch()
+            if k in (ord("q"), 27):
+                return None
+            elif k in (curses.KEY_UP, ord("k")):
+                sel -= 1
+            elif k in (curses.KEY_DOWN, ord("j")):
+                sel += 1
+            elif k == curses.KEY_PPAGE:
+                sel -= list_h
+            elif k == curses.KEY_NPAGE:
+                sel += list_h
+            elif k in (curses.KEY_HOME, ord("g")):
+                sel = 0
+            elif k in (curses.KEY_END, ord("G")):
+                sel = len(metas) - 1
+            elif k in (curses.KEY_ENTER, 10, 13):
+                return metas[sel]
+
+    return curses.wrapper(draw)
+
+
+def resolve_pdir(target):
+    """Resolve a project dir from an explicit name/path, else the current cwd."""
+    if target:
+        pdir = ROOT / target
+        if not pdir.is_dir():
+            pdir = ROOT / encode(target)
+        return pdir
+    pdir = ROOT / encode(os.getcwd())
+    if not pdir.is_dir():
+        singles = [p for p in ROOT.iterdir() if p.is_dir()]
+        if len(singles) == 1:
+            pdir = singles[0]
+    return pdir
+
+
+def main(argv) -> int:
+    full_id = show_all = recap = interactive = False
+    target = None
+    for a in argv:
+        if a in ("-a", "--all"):
+            show_all = True
+        elif a in ("-f", "--full", "--full-id"):
+            full_id = True
+        elif a in ("-r", "--recap"):
+            recap = True
+        elif a in ("-i", "--interactive"):
+            interactive = True
+        elif a in ("-h", "--help"):
+            print(__doc__)
+            return 0
+        elif a.startswith("-"):
+            print(f"unknown option: {a}\n", file=sys.stderr)
+            print(__doc__, file=sys.stderr)
+            return 2
+        else:
+            target = a
+
+    if not ROOT.is_dir():
+        print(f"No Claude projects directory at {ROOT}", file=sys.stderr)
+        return 1
+
+    project_dirs = sorted(
+        (p for p in ROOT.iterdir() if p.is_dir()),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+
+    # Interactive mode handles --all itself (cross-project browse), so check it first.
+    if interactive:
+        if show_all:
+            metas = []
+            for p in project_dirs:
+                metas += collect(p, keep_prompts=12)
+            metas.sort(key=lambda m: m["last"] or "", reverse=True)
+        else:
+            pdir = resolve_pdir(target)
+            metas = collect(pdir, keep_prompts=12) if pdir.is_dir() else []
+        if not metas:
+            print("No sessions found.", file=sys.stderr)
+            print("Try:  list-sessions -i --all", file=sys.stderr)
+            return 1
+        multi = len({m["project"] for m in metas}) > 1
+        chosen = run_interactive(metas, multi_project=multi)
+        if chosen:
+            # Print a resume command the shell can act on. resume-by-id is scoped
+            # to the session's project dir, so cd there first when it differs.
+            cwd = chosen.get("cwd")
+            if cwd and Path(cwd).resolve() != Path.cwd():
+                print(f"cd {shlex.quote(cwd)} && claude --resume {chosen['id']}")
+            else:
+                print(f"claude --resume {chosen['id']}")
+        return 0
+
+    if show_all:
+        for i, p in enumerate(project_dirs):
+            if i:
+                print()
+            list_project(p, full_id, recap)
+        return 0
+
+    pdir = resolve_pdir(target)
+    if not pdir.is_dir():
+        print(f"No sessions found for this project ({pdir.name}).", file=sys.stderr)
+        print("Try:  list-sessions --all", file=sys.stderr)
+        return 1
+
+    list_project(pdir, full_id, recap)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
