@@ -5,12 +5,12 @@ A tiny, zero-dependency CLI to **list, recap, and interactively browse your
 transcript files Claude Code writes under `~/.claude/projects/`.
 
 It shows the same AI-generated titles as the `claude --resume` picker, plus the
-working directory, an "active span / idle time" recap, and your last few prompts
+launch directory, an "active span / idle time" recap, and your last few prompts
 per session — so you can actually find *that one session* you were working in.
 
 ```
   -workspaces-myrepo   (12 sessions)
-  last activity        started     session id  lines  title                                       working dir
+  last activity        started     session id  lines  title                                       launch dir
   ------------------------------------------------------------------------------------------------------------
   2026-06-16T11:00:57  2026-06-15  c209a7c7…    494  Find session for energy reuse study         ~/code/myrepo
   2026-06-16T09:27:09  2026-06-08  752fcad2…   3300  Clarify CEC checking command usage          ~/code/myrepo
@@ -68,7 +68,7 @@ eval "$(list-sessions -i)"     # browse, hit Enter, drop into that session
 ```
 
 Combine with `--all` to browse every project at once (rows are tagged with the
-working dir, and the printed command `cd`s into the right directory first).
+launch dir, and the printed command `cd`s into the right directory first).
 
 ## How it works
 
@@ -77,7 +77,15 @@ Claude Code stores each session as an `<id>.jsonl` transcript under
 directory with every non-alphanumeric character replaced by `-`
 (so `/home/me/code/myrepo` → `-home-me-code-myrepo`). There is no index file;
 this tool just scans those transcripts and pulls out the title (`ai-title`),
-timestamps, working dir (`cwd`), and recent prompts.
+timestamps, launch dir, and recent prompts.
+
+Transcript entries each carry a `cwd`, but it tracks the **shell's** working
+directory, which drifts as tools `cd` around during a session — so the last one
+in a transcript is often some subdirectory. Only the *launch* dir names the
+project folder, and `claude --resume <id>` only searches the project folder for
+the directory you invoke it from. So the launch dir is recovered as the first
+`cwd` in the transcript whose encoding matches the project folder's name — that
+is the dir the printed resume command `cd`s to.
 
 Set `CLAUDE_CONFIG_DIR` to point at a non-default Claude config location;
 otherwise it uses `~/.claude`.

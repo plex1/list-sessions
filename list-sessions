@@ -17,6 +17,10 @@ Usage:
     list-sessions -i | --interactive  # TUI: arrow through sessions, preview recent prompts
     list-sessions -h | --help    # this help
 
+The "launch dir" column is the directory Claude Code was started in -- the one
+that names the project folder. (Transcripts also record the shell's cwd as it
+moves around during a session; that is not the dir you resume from.)
+
 Interactive mode: ↑/↓ (or j/k) to move, PgUp/PgDn, g/G for top/bottom, q to quit.
 Press Enter to pick a session -- the resume command is printed to stdout, so:
     eval "$(list-sessions -i)"     # browse, hit Enter, drop straight into the session
@@ -42,13 +46,32 @@ from pathlib import Path
 ROOT = Path(os.environ.get("CLAUDE_CONFIG_DIR") or (Path.home() / ".claude")) / "projects"
 
 
+def _encode_raw(path: str) -> str:
+    return re.sub(r"[^a-zA-Z0-9]", "-", str(path))
+
+
 def encode(path: str) -> str:
     """Replicate Claude Code's cwd -> project-folder encoding."""
-    return re.sub(r"[^a-zA-Z0-9]", "-", str(Path(path).resolve()))
+    return _encode_raw(Path(path).resolve())
+
+
+def launch_dir(cwds, project: str):
+    """The directory Claude Code was launched from, for a session in `project`.
+
+    Transcript entries carry a `cwd` that follows the *shell* as tools cd around,
+    so the last one seen is often a subdirectory. Only the launch dir names the
+    project folder, and only the project folder is searched by `claude --resume
+    <id>` -- so pick the first cwd whose encoding is this folder's name.
+    """
+    for c in cwds:
+        if _encode_raw(c) == project or encode(c) == project:
+            return c
+    return cwds[0] if cwds else None  # unrecognised layout: the earliest is the best guess
 
 
 def parse(jsonl: Path, keep_prompts: int = 0):
-    first_ts = last_ts = title = summary = ai_title = last_user = cwd = None
+    first_ts = last_ts = title = summary = ai_title = last_user = None
+    cwds = []
     prompts = deque(maxlen=keep_prompts) if keep_prompts else None
     n = 0
     try:
@@ -65,8 +88,9 @@ def parse(jsonl: Path, keep_prompts: int = 0):
                     ai_title = o.get("aiTitle")
                 if o.get("type") == "summary" and not summary:
                     summary = o.get("summary")
-                if o.get("cwd"):
-                    cwd = o.get("cwd")  # keep the most recent working dir seen
+                c = o.get("cwd")
+                if c and (not cwds or cwds[-1] != c):
+                    cwds.append(c)  # in order: the shell's cwd drifts as tools cd around
                 ts = o.get("timestamp")
                 if ts:
                     if first_ts is None:
@@ -110,7 +134,7 @@ def parse(jsonl: Path, keep_prompts: int = 0):
         "title": ai_title or summary or title or "(no text)",
         "last_prompt": last_user,
         "prompts": list(prompts) if prompts is not None else [],
-        "cwd": cwd,
+        "cwds": cwds,
     }
 
 
@@ -151,6 +175,7 @@ def list_project(pdir: Path, full_id: bool, recap: bool = False) -> int:
         if not meta:
             continue
         meta["id"] = f.stem
+        meta["cwd"] = launch_dir(meta["cwds"], pdir.name)
         rows.append(meta)
     rows.sort(key=lambda m: m["last"] or "", reverse=True)
     idw = 36 if full_id else 9
@@ -159,7 +184,7 @@ def list_project(pdir: Path, full_id: bool, recap: bool = False) -> int:
     print(f"  {pdir.name}   ({len(rows)} sessions)")
     print(
         f"  {'last activity':19}  {'started':10}  {'session id':{idw}} "
-        f"{'lines':>6}  {'title':{tw}}  working dir"
+        f"{'lines':>6}  {'title':{tw}}  launch dir"
     )
     print("  " + "-" * (19 + 2 + 10 + 2 + idw + 1 + 6 + 2 + tw + 2 + 24))
     for m in rows:
@@ -187,6 +212,7 @@ def collect(pdir: Path, keep_prompts: int = 0):
             continue
         m["id"] = f.stem
         m["project"] = pdir.name
+        m["cwd"] = launch_dir(m["cwds"], pdir.name)
         a, b = _parse_ts(m["first"]), _parse_ts(m["last"])
         m["_span"] = _human((b - a).total_seconds()) if a and b else "?"
         m["_idle"] = _human((now - b).total_seconds()) if b else "?"
@@ -373,7 +399,8 @@ def main(argv) -> int:
         chosen = run_interactive(metas, multi_project=multi)
         if chosen:
             # Print a resume command the shell can act on. resume-by-id is scoped
-            # to the session's project dir, so cd there first when it differs.
+            # to the session's project dir, so cd to the dir that names it (the
+            # launch dir -- NOT wherever the session's shell happened to end up).
             cwd = chosen.get("cwd")
             if cwd and Path(cwd).resolve() != Path.cwd():
                 print(f"cd {shlex.quote(cwd)} && claude --resume {chosen['id']}")
