@@ -1,22 +1,16 @@
 # list-sessions
 
-Browse, fork and merge your [Claude Code](https://claude.com/claude-code)
-sessions from the terminal. The single-file Python CLI reads transcripts
-from `~/.claude/projects/` and lets Claude manage Git branches and subtrees.
+Browse, fork and merge **Claude Code and Codex** sessions in one terminal
+picker. Press `t` to see how your sessions relate. Press `a` to switch agents
+for a new fork, Git worktree or subtree. See [Development workflows](#development-workflows)
+for a mixed-agent example and other ways to organize your work.
 
-See [Development workflows](#development-workflows) for examples of parallel
-features, competing experiments, component development and side investigations.
-
-It shows the same AI-generated titles as the `claude --resume` picker, plus the
-launch directory, an "active span / idle time" recap, and your last few prompts
-per session — so you can actually find *that one session* you were working in.
-
-```
-  -workspaces-myrepo   (12 sessions)
-  last activity        started     session id  lines  title                                       launch dir
-  ------------------------------------------------------------------------------------------------------------
-  2026-06-16T11:00:57  2026-06-15  c209a7c7…    494  Find session for energy reuse study         ~/code/myrepo
-  2026-06-16T09:27:09  2026-06-08  752fcad2…   3300  Clarify CEC checking command usage          ~/code/myrepo
+```text
+● [Claude] [main] Spire HDL development              c209a7c7
+├──● [Codex] to-mlir [branch]                        019ac156
+│  ├──● [Claude] architecture-review [fork]          6042cfc1
+│  └──● [Codex] sequential-support [branch]          019b1312
+└──● [Claude] evaluator [subtree src/evaluator]       85f42c1a
 ```
 
 ## Requirements
@@ -31,7 +25,7 @@ per session — so you can actually find *that one session* you were working in.
 It's a single file. Clone and run it, or drop it on your `PATH`:
 
 ```bash
-git clone https://github.com/plex1/list-sessions.git
+git clone --branch feature/session-branches https://github.com/plex1/list-sessions.git
 cd list-sessions
 ./list-sessions                       # run in place
 
@@ -43,40 +37,41 @@ ln -s "$PWD/list-sessions" ~/.local/bin/list-sessions
 
 ```text
 list-sessions                # sessions for the project matching the current dir
-list-sessions -a | --all     # every project under ~/.claude/projects
+list-sessions -a | --all     # all Claude and Codex projects
 list-sessions <project>      # a project folder name, or a path whose project is resolved
-list-sessions -f | --full    # full session ids (copy/paste into `claude --resume`)
+list-sessions -f | --full    # full session IDs
 list-sessions -r | --recap   # add a recap line: active span, idle time, last prompt
 list-sessions -i | --interactive   # browse, fork, branch, split subtrees and merge
 list-sessions -ai            # browse all projects interactively (-a -i)
 list-sessions -h | --help
 ```
 
-The table lists recent activity first. Resume one with:
-
-```bash
-claude --resume <session-id>
-```
+The table includes the agent, last activity, start date, session ID, line
+count, title and launch directory. Short IDs use the first eight characters
+for Claude and the last eight for Codex, since nearby Codex sessions often
+share a prefix. Use `-f` for full IDs and `-r` for active span, idle time
+and the last prompt.
 
 ### Interactive mode
 
-`list-sessions -i` opens a two-pane terminal UI: the session list on top, and a
-preview of the **last ~12 prompts** of the highlighted session below — so you
-get context, not just the last message.
+`list-sessions -i` opens the current project with a preview of up to 12 recent
+prompts. Use `list-sessions -ai` (or `-ia`) to browse every project.
 
-- `↑`/`↓` (or `j`/`k`) move · `PgUp`/`PgDn` · `g`/`G` top/bottom · `q` quit
-- `Enter` opens Claude Code directly in the selected session's launch directory.
-  When Claude exits, your shell is still in its original directory.
-- `p` prints a resume command for an existing session without launching Claude.
-
-Use `list-sessions -ai` (or `-ia`) to browse every project. To return to a branch,
-press `t`, highlight the branch and press `Enter`. Claude opens in its worktree.
+- `↑`/`↓` or `j`/`k` move through sessions. Use `PgUp`/`PgDn` to page,
+  `g`/`G` to jump to the top or bottom and `q` to quit.
+- `Enter` resumes the highlighted session with its original agent in its
+  launch directory. Your shell stays in the original directory when you exit.
+- `p` prints the corresponding `claude --resume` or `codex resume` command.
+- `t` toggles the tree. Highlight a branch and press `Enter` to reopen its worktree.
+- `a` switches the **child agent** shown in the footer for the next `f`, `b`
+  or `s`. Moving to another row restores the default, the highlighted agent.
+  The command-line flag `-a` means all projects.
 
 ### Start inside a nested repository
 
-If you started Claude in a parent workspace and later worked in a dependency,
+If you started a session in a parent workspace and later worked in a dependency,
 you can run the picker directly from that dependency. For example, from the
-workspace where you launched Claude, run
+workspace where you launched the agent, run
 
 ```bash
 cd rtlscout/deps/spire-hdl
@@ -92,7 +87,7 @@ Select the workspace session and press `b` or `s`. The repository prompt
 defaults to the checkout where you ran the picker. Press Enter to accept it,
 then name the branch and review the plan. The original workspace session
 remains the parent. Pressing Enter on that session in the picker still
-resumes Claude in its original launch directory.
+resumes the agent in its original launch directory.
 
 ### Visual branch tree
 
@@ -101,11 +96,11 @@ selection, recent prompts and session actions. In the tree, `←` jumps to the
 parent and `→` to the first child. Use `↑` and `↓` to visit other branches.
 
 ```text
-● [main] Improve compiler performance                  c209a7c7
-├──● parser [subtree src/parser]                       85f42c1a
-│  └──● fast-path [branch] · merged c3df029e           6042cfc1
-└──● review [fork]                                     bd4c5b97
-○ Standalone session                                   71ca0ff3
+● [Claude] [main] Improve compiler performance       c209a7c7
+├──● [Codex] parser [subtree src/parser]             019ac156
+│  └──● [Codex] fast-path [branch] · merged c3df029e 019b1312
+└──● [Claude] review [fork]                          bd4c5b97
+○ [Codex] Standalone session                         019c0ff3
 ```
 
 Lines show the session relationships recorded by this picker. A merged
@@ -126,10 +121,27 @@ in different directories.
 | `s` | Split a tracked directory into its own Git branch and worktree, then fork there. |
 | `m` | Ask the child for a handover, then open the parent for review and integration. |
 
-These keys start Claude Code directly. Use a recent, authenticated Claude Code CLI with
-`--fork-session` and `--session-id`. Git actions also need a POSIX shell, Git
-with worktree support and, for `s`, `git subtree`. Agent calls use your Claude
-account. Work only in repositories you trust.
+Use an authenticated CLI for each agent you run. Claude Code needs
+`--fork-session` and `--session-id`. Codex needs `exec fork`, `--json`,
+`--ephemeral` and `resume`. Git actions require a POSIX shell, Git worktrees
+and, for `s`, `git subtree`. Work only in repositories you trust.
+
+#### Switching agents and cancelling
+
+By default, the child uses its parent's native fork feature and inherits the
+conversation. When you switch agents with `a`, the source agent writes a
+handover. Review it for sensitive details before sharing it. The destination
+starts a new conversation with that summary, the main and immediate parent
+session references, and the working directory and Git context. The picker
+doesn't copy the full transcript across agents. Both agents can still read
+files according to their own permissions.
+
+The first confirmation starts the workflow. Declining it starts no agent.
+At the cross-agent handover preview, press `Enter` or type `n` to cancel.
+The destination receives nothing and the picker stops before setting up a
+new worktree or starting a merge. The source has already generated the
+summary. Claude saves that turn in the source conversation. Codex uses a
+temporary read-only fork. Agent turns can count toward usage on each account.
 
 #### Choose the repository first
 
@@ -190,34 +202,38 @@ repository's submodule pointer stays unchanged.
 
 #### What the agents do
 
-- **Setup** uses the current checked-out commit. A one-shot Claude agent gets
-  a temporary shell command for the displayed Git operations. It creates
-  `sessions/<name>` in a sibling directory at `<repo>.sessions/<name>`.
-  Subtrees use `git subtree split --rejoin`, which can add a history-only
-  commit to the parent branch. The picker checks the resulting branch, file
-  tree and ancestry before starting the interactive fork.
+Setup starts from the checked-out commit. With a Claude parent, a one-shot
+Claude agent runs a temporary helper containing the displayed Git commands.
+With a Codex parent, a read-only Codex agent reviews those commands. Only
+after an explicit `APPROVE` does the picker run the fixed helper locally.
+
+The helper creates `sessions/<name>` in a sibling worktree at
+`<repo>.sessions/<name>`. Subtrees use `git subtree split --rejoin`, which
+can add a history-only commit to the parent branch. The picker checks the
+resulting branch, file tree and ancestry before opening the new session.
 
 #### What happens when you press `m`
 
-Select the child and review the proposed merge. One confirmation starts
-both agents in sequence, including for conversation-only merges.
+Select the child and confirm the proposed merge. The recorded parent
+determines the receiving agent, regardless of the `a` setting.
 
-1. **Child handover.** Claude resumes the child for one extra turn with
-   tools disabled. It uses the available conversation history to summarize
-   objectives, changes, key files, design decisions and rationale, failed
-   approaches, test results, limitations and integration recommendations.
-   This turn uses your Claude account. It does not run tests or change code.
+1. **Child handover.** The child summarizes objectives, changes, key files,
+   design decisions and rationale, failed approaches, tests, limitations and
+   integration recommendations. Claude runs with tools disabled. Codex
+   uses a temporary read-only fork. If the agents differ, review the
+   handover and confirm sharing it with the parent.
 2. **Parent review.** The picker checks the merge plan again. It stops if
-   the handover fails, is empty or the plan has changed. Otherwise, Claude
-   resumes the parent, compares the handover with the parent's objectives
-   and can consult the child's last 12 text turns and full transcript.
-   If the parent transcript has expired, Claude forks the child conversation
-   in the parent's directory.
+   the handover fails, is empty or the plan has changed. The parent agent
+   compares the summary with its own objectives. When both sessions use
+   the same agent, it can also consult the child's last 12 text turns and
+   full transcript. If the parent transcript is missing, the picker forks
+   the child in the parent directory for a same-agent merge or starts a
+   fresh conversation with the parent's agent for a cross-agent merge.
 3. **Integration and validation.** For Git changes, the parent agent reviews
    the diff, runs `git merge --no-ff` or `git subtree merge` if safe, handles
    conflicts and runs relevant tests. Plain forks and commits already in
    the target history skip the Git merge.
-4. **Parent summary.** Claude records decisions, lessons learned, verified
+4. **Parent summary.** The parent records decisions, lessons learned, verified
    results, remaining risks and next steps in its reply. The conversations
    stay separate. The picker removes the temporary handover and excerpt
    files when the parent exits. For Git merges, it checks the target history
@@ -230,7 +246,9 @@ If interrupted, check the displayed locations for partial Git operations.
 After a successful setup, a pending row lets you retry the fork with Enter.
 
 Session links are local JSON files under `$CLAUDE_CONFIG_DIR/list-sessions/`
-(default `~/.claude/list-sessions/`). They contain IDs, paths and Git metadata.
+(default `~/.claude/list-sessions/`). The picker uses this directory even on
+Codex-only systems. Links contain agent names, IDs, paths and Git metadata.
+Older links without agent names belong to Claude.
 Only forks created through this picker have a recorded merge destination.
 
 ## Development workflows
@@ -241,10 +259,31 @@ back, select the **child** and press `m`. Each merge goes up one level.
 
 | I want to… | Key | Where the work happens |
 | --- | --- | --- |
+| [Use Codex for implementation and Claude for review](#cross-agent-mlir-workflow) | `a`, then `b` or `f` | Choose a different agent for each child |
 | [Build independent features](#parallel-feature-development) | `b` | One full checkout per feature |
 | [Compare alternative solutions](#competing-experiments) | `b` | Separate checkouts starting at the same commit |
 | [Work on one component](#component-development) | `s`, then `b` | A tracked directory becomes the root of its own checkout |
 | [Investigate a question](#side-investigations) | `f` | A separate conversation sharing the parent's files |
+
+### Cross-agent MLIR workflow
+
+1. From `rtlscout/deps/spire-hdl`, run `list-sessions -i`. Select your Claude
+   development session. If it isn't listed, use `list-sessions -ai`.
+2. Press `a` until the footer shows `child [Codex]`, then `b`. Choose
+   `spire-hdl` as the repository, name the branch `to-mlir`, confirm the
+   plan and review the handover. Approve sharing to create the worktree
+   and open Codex there. Ask Codex to implement, test and commit the translator.
+3. Run the picker again and press `t`. Highlight `to-mlir`, press `a` for
+   Claude, then `f`. Name the fork `architecture-review` and approve the
+   handover. Ask Claude to review without editing. A fork shares the files
+   in the translator worktree.
+4. Select `architecture-review` and press `m` to bring its findings back to
+   Codex. This step only transfers knowledge. Address the review and commit
+   any changes in `to-mlir`.
+5. Select `to-mlir` and press `m`. Review the proposed Git merge and the
+   Codex handover. Claude resumes the original parent to integrate and test
+   the work. For a detached submodule, check the separate integration
+   worktree described above.
 
 ### Parallel feature development
 
@@ -342,17 +381,22 @@ the directory you invoke it from. So the launch dir is recovered as the first
 `cwd` in the transcript whose encoding matches the project folder's name — that
 is the directory the picker uses to resume the session.
 
-Set `CLAUDE_CONFIG_DIR` to point at a non-default Claude config location;
-otherwise it uses `~/.claude`.
+Set `CLAUDE_CONFIG_DIR` to change the Claude configuration directory.
 
-> **Note:** the transcript layout is an internal Claude Code detail, not a public
-> API — it can change between Claude Code versions. Tested against Claude Code
-> 2.1.x.
+For Codex, the picker scans `$CODEX_HOME/sessions/**/*.jsonl` (default
+`~/.codex/sessions/`) and reads the thread ID and launch directory from
+`session_meta`. It uses titles from `session_index.jsonl` when available
+and falls back to the first user prompt. It skips archived sessions,
+internal subagents and older records without a usable launch directory.
+Previews use conversation messages and omit tool output and reasoning.
+
+Both transcript formats are internal and can change. The CLI integration
+was checked with Claude Code 2.1.352 and Codex 0.179.0.
 
 ## Tests
 
 Run `python3 -m unittest -v`. The tests use temporary repositories, real
-Git commands and a stand-in for Claude. They require no model credentials.
+Git commands and stand-ins for both CLIs. They require no model credentials.
 
 ## License
 

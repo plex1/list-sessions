@@ -27,6 +27,9 @@ class SessionFixture(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         root = Path(temp.name).resolve()
         projects = patch.object(sessions, "ROOT", root / "config/projects")
+        codex = patch.object(sessions, "CODEX_HOME", root / "codex")
+        codex.start()
+        self.addCleanup(codex.stop)
         projects.start()
         self.addCleanup(projects.stop)
         self.repo = root / "repo with spaces"
@@ -110,12 +113,12 @@ class SessionTests(SessionFixture):
         fork(self.parent, "second", "2026-08-01T10:00:00Z")
         rows = self.rows()
         labels = [sessions.tree_row(row, 60)[:-10].strip() for row in rows]
-        self.assertEqual(labels, ["● [main] review changes", "├──● first [fork]",
-                                  "│  └──● nested [fork]", "└──● second [fork]"])
+        self.assertEqual(labels, ["● [Claude] [main] review changes", "├──● [Claude] first [fork]",
+                                  "│  └──● [Claude] nested [fork]", "└──● [Claude] second [fork]"])
         deep = dict(rows[2], connector="│  " * 20 + "└──")
         narrow = sessions.tree_row(deep, 38)
         self.assertEqual(len(narrow), 38)
-        self.assertIn("└──● nested", narrow)
+        self.assertIn("└──● [Claude] nested", narrow)
         self.assertTrue(narrow.endswith(deep["id"][:8]))
 
     def test_tree_toggle_and_navigation(self):
@@ -133,7 +136,7 @@ class SessionTests(SessionFixture):
                 patch.object(curses, "wrapper", lambda draw: draw(screen)), patch.object(curses, "curs_set"):
             self.assertEqual(sessions.run_interactive(rows), ("resume", rows[1]))
             self.assertEqual(sessions.run_interactive(rows), ("resume", rows[0]))
-        self.assertTrue(any("└──● child" in call.args[2] for call in screen.addstr.call_args_list))
+        self.assertTrue(any("└──● [Claude] child" in call.args[2] for call in screen.addstr.call_args_list))
 
     def test_conversation_fork_and_merge(self):
         with patch.object(sessions, "claude") as agent, patch(
@@ -233,7 +236,7 @@ class SessionTests(SessionFixture):
 
 
 @unittest.skipUnless(shutil.which("git"), "Git required")
-class GitTests(SessionFixture):
+class GitFixture(SessionFixture):
     def setUp(self):
         super().setUp()
         repo = self.repo
@@ -267,6 +270,8 @@ class GitTests(SessionFixture):
             subprocess.run(shlex.split(command), cwd=cwd, check=True, capture_output=True,
                            env=dict(os.environ, GIT_MERGE_AUTOEDIT="no"))
 
+
+class GitTests(GitFixture):
     def create(self, row, kind, name, prefix=""):
         link = sessions.new_link(row, kind, name, prefix)
         with patch.object(sessions, "claude", self.agent):
@@ -311,7 +316,7 @@ class GitTests(SessionFixture):
             self.assertEqual(sessions.main(["-i"]), 0)
         rows = picker.call_args.args[0]
         self.assertEqual([row["id"] for row in rows], [visitor["id"]])
-        self.assertEqual(sessions.reference(rows[0]), visitor)
+        self.assertEqual(sessions.reference(rows[0]), dict(visitor, agent="claude"))
         with patch("builtins.input", return_value=""):
             self.assertEqual(sessions.branch_directory(rows[0]), source)
         with patch.object(sessions, "claude") as agent:
@@ -455,7 +460,7 @@ class GitTests(SessionFixture):
     def test_nested_branch_from_subtree(self):
         outer = self.create(self.parent, "subtree", "library", "src/lib")
         source = Path(outer["worktree"])
-        self.assertIn("└──● library [subtree src/lib]", sessions.tree_row(self.rows()[1], 60))
+        self.assertIn("└──● [Claude] library [subtree src/lib]", sessions.tree_row(self.rows()[1], 60))
         self.assertTrue((source / "code").is_file())
         self.assertFalse((source / "readme").exists())
         inner = self.create(self.rows()[1], "branch", "refactor")

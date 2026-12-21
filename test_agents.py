@@ -1,0 +1,259 @@
+"""Offline tests for Codex discovery and cross-agent session trees."""
+import json
+import os
+import shlex
+import shutil
+import subprocess
+import unittest
+import uuid
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+import test_list_sessions as base
+
+sessions = base.sessions
+
+
+def write_codex(cwd, sid=None, *, source="cli", message="Review compiler"):
+    sid = sid or str(uuid.uuid4())
+    path = sessions.CODEX_HOME / "sessions/2026/01/01" / f"rollout-example-{sid}.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w") as stream:
+        def emit(kind, **payload):
+            stream.write(json.dumps(dict(type=kind, timestamp="2026-01-01T12:00:00Z",
+                                         payload=payload)) + "\n")
+
+        emit("session_meta", id=sid, cwd=str(cwd), source=source)
+        emit("response_item", type="message", role="developer", content="private instructions")
+        emit("response_item", type="message", role="user", content="<environment_context>hidden")
+        emit("event_msg", type="user_message", message=message)
+        emit("response_item", type="message", role="user",
+             content=[dict(type="input_text", text=message)])
+        emit("response_item", type="reasoning", content="private")
+        emit("response_item", type="function_call_output", output="secret tool output")
+        emit("response_item", type="message", role="assistant",
+             content=[dict(type="output_text", text="verified")])
+        stream.write("partial record")
+    return dict(id=sid, cwd=str(cwd), project=sessions.encode(cwd), agent="codex")
+
+
+class AgentTests(base.SessionFixture):
+    def test_matching_ids_keep_distinct_owners(self):
+        write_codex(self.repo, sid=self.parent["id"])
+        rows = self.rows()
+        self.assertEqual(len(rows), 2)
+        self.assertEqual({sessions.owner(row) for row in rows}, {"claude", "codex"})
+
+    def test_codex_visits_use_structured_workdir(self):
+        workspace = self.repo.parent
+        ref = write_codex(workspace, message="Review " + str(self.repo))
+        path = sessions.transcript(ref)
+        row = sessions.parse_codex(ref["id"], str(workspace), path, None, 12)
+        self.assertFalse(sessions.visited_repo(row, self.repo))
+        payload = dict(type="function_call", name="exec_command",
+                       arguments=json.dumps(dict(workdir=str(self.repo), cmd="pwd")))
+        with path.open("a") as stream:
+            stream.write("\n" + json.dumps(dict(type="response_item", payload=payload)) + "\n")
+        rows = sessions.interactive_rows([sessions.ROOT / sessions.encode(self.repo)],
+                                         local_dir=self.repo, repo=self.repo)
+        self.assertEqual(rows[1]["preferred_repo"], self.repo)
+        self.assertEqual(rows[1]["cwd"], str(workspace))
+
+    def test_mixed_session_list_and_codex_only_install(self):
+        ref = write_codex(self.repo)
+        write_codex(self.repo, source={"subagent": {"name": "internal"}})
+        index = sessions.CODEX_HOME / "session_index.jsonl"
+        index.write_text(json.dumps(dict(id=ref["id"], thread_name="Backend review")) + "\n")
+        rows = self.rows()
+        self.assertEqual({sessions.owner(r) for r in rows}, {"claude", "codex"})
+        self.assertEqual(len(rows), 2)
+        row = next(r for r in rows if r["id"] == ref["id"])
+        self.assertEqual(row["title"], "Backend review")
+        self.assertEqual(row["prompts"], ["Review compiler"])
+        self.assertEqual(row["dialogue"], [("user", "Review compiler"), ("assistant", "verified")])
+        with patch.object(sessions, "ROOT", self.repo / "missing/projects"), \
+                patch.object(sessions, "run_interactive", return_value=("print", row)), \
+                patch("builtins.print") as output:
+            self.assertEqual(sessions.main(["-ai"]), 0)
+            self.assertEqual(shlex.split(output.call_args.args[0])[-5:],
+                             ["codex", "resume", "-C", str(self.repo), ref["id"]])
+            self.assertEqual(sessions.main(["-a"]), 0)
+            self.assertTrue(any("Codex" in str(c) for c in output.call_args_list))
+
+    def test_agent_toggle_uses_highlighted_session(self):
+        import curses
+        write_codex(self.repo)
+        rows = self.rows()
+        screen = Mock()
+        screen.getmaxyx.return_value = (24, 100)
+        screen.getch.side_effect = [ord("t"), ord("a"), ord("b"), ord("a"), ord("j"), ord("f")]
+        with patch("sys.stdin.isatty", return_value=True), patch("sys.stdout.isatty", return_value=True), \
+                patch.object(curses, "wrapper", lambda draw: draw(screen)), patch.object(curses, "curs_set"):
+            action, row = sessions.run_interactive(rows)
+            self.assertEqual(action, "branch")
+            self.assertNotEqual(sessions.owner(row), row["child_agent"])
+            action, row = sessions.run_interactive(rows)
+            self.assertEqual(action, "fork")
+            self.assertEqual(row["child_agent"], sessions.owner(rows[1]))
+
+    def test_codex_native_fork_uses_only_returned_thread_id(self):
+        parent = write_codex(self.repo)
+        link = sessions.new_link(parent, "fork", "experiment")
+        sessions.save_link(link)
+        child = write_codex(self.repo)
+        write_codex(self.repo, message="unrelated concurrent session")
+        with patch.object(sessions, "codex_turn", return_value=(child["id"], "ok")) as turn, \
+                patch.object(sessions, "open_agent") as opened:
+            sessions.launch_fork(link)
+        self.assertEqual(turn.call_args.kwargs["fork"], parent["id"])
+        opened.assert_called_once_with(child)
+        self.assertEqual(list(sessions.load_links()), [child["id"]])
+
+    def test_bad_codex_results_stop(self):
+        for data in (b"invalid", b"", b'{"type":"turn.failed"}', b'{"type":"turn.completed"}'):
+            with self.subTest(data=data), patch("subprocess.run", return_value=Mock(
+                    stdout=data, returncode=0)), self.assertRaises(sessions.SessionError):
+                sessions.codex_turn(self.repo, "test")
+
+    def test_codex_json_transport_and_resume(self):
+        ref = write_codex(self.repo)
+        sid = str(uuid.uuid4())
+        result = "\n".join(json.dumps(obj) for obj in (
+            dict(type="thread.started", thread_id=sid),
+            dict(type="item.completed", item=dict(type="agent_message", text="answer")),
+            dict(type="turn.completed"))).encode()
+        with patch("subprocess.run", return_value=Mock(stdout=result, returncode=0)) as proc:
+            self.assertEqual(sessions.agent_summary(ref, "private prompt"), "answer")
+            cmd = proc.call_args.args[0]
+            self.assertIn("--ephemeral", cmd)
+            self.assertIn("read-only", cmd)
+            self.assertIn("fork", cmd)
+            self.assertIn(ref["id"], cmd)
+            self.assertNotIn("private prompt", cmd)
+            self.assertEqual(proc.call_args.kwargs["input"], b"private prompt")
+            sessions.session_action("resume", ref)
+            self.assertEqual(proc.call_args.args[0], ["codex", "resume", "-C", ref["cwd"], ref["id"]])
+
+    def test_declined_transfer_creates_no_link_or_target(self):
+        with patch("builtins.input", side_effect=["review", "y", "n"]), \
+                patch.object(sessions, "require_destination"), \
+                patch.object(sessions, "claude", return_value=base.CHILD_RESULT), \
+                patch.object(sessions, "codex_turn") as turn:
+            sessions.session_action("fork", dict(self.parent, child_agent="codex"))
+        turn.assert_not_called()
+        self.assertEqual(sessions.load_links(), {})
+
+    def test_missing_destination_stops_before_handover(self):
+        with patch("builtins.input", side_effect=["review", "y"]), \
+                patch("shutil.which", return_value=None), patch.object(sessions, "agent_summary") as summary, \
+                self.assertRaisesRegex(sessions.SessionError, "codex on PATH"):
+            sessions.session_action("fork", dict(self.parent, child_agent="codex"))
+        summary.assert_not_called()
+
+    def test_legacy_claude_link(self):
+        link = sessions.new_link(self.parent, "fork", "old")
+        for k in ("parent", "main", "child"):
+            link[k].pop("agent", None)
+        sessions.save_link(link)
+        self.write_session(link["child"])
+        self.assertEqual(sessions.owner(self.rows()[1]["link"]["child"]), "claude")
+
+
+@unittest.skipUnless(shutil.which("git"), "Git required")
+class MixedGitTests(base.GitFixture):
+    def setUp(self):
+        super().setUp()
+        available = patch.object(sessions, "require_destination")
+        available.start()
+        self.addCleanup(available.stop)
+
+    def test_nearby_codex_threads_have_separate_detached_targets(self):
+        sessions.git(self.repo, "checkout", "-q", "--detach")
+        prefix = "019ac156-0000-7000-8000-"
+        first = write_codex(self.repo, sid=prefix + "000000000001")
+        second = write_codex(self.repo, sid=prefix + "000000000002")
+        self.assertNotEqual(sessions.short_id(first), sessions.short_id(second))
+        a = sessions.new_link(first, "branch", "first")
+        b = sessions.new_link(second, "branch", "second")
+        self.assertNotEqual(a["target"], b["target"])
+        self.assertNotEqual(a["repo"], b["repo"])
+
+    def test_declining_preview_skips_worktree(self):
+        with patch("builtins.input", side_effect=["", "not-created", "y", ""]), \
+                patch.object(sessions, "claude", return_value=base.CHILD_RESULT), \
+                patch.object(sessions, "setup_worktree") as setup, \
+                patch.object(sessions, "codex_turn") as turn:
+            sessions.session_action("branch", dict(self.parent, child_agent="codex"))
+        setup.assert_not_called()
+        turn.assert_not_called()
+        self.assertEqual(sessions.load_links(), {})
+
+    def exercise(self, source, target, kind):
+        parent = write_codex(self.repo) if source == "codex" else self.parent
+        args = ["", "translation"] + (["src/lib"] if kind == "subtree" else []) + ["y", "y"]
+        active = {}
+        transfer = "handover text agreed for transfer"
+        def codex(cwd, prompt, *, fork=None, temporary=False):
+            if temporary:
+                if fork:
+                    self.assertIn(fork, [parent["id"], active.get("id")])
+                    return str(uuid.uuid4()), transfer
+                return str(uuid.uuid4()), "APPROVE"
+            self.assertIsNone(fork)
+            self.assertIn(transfer, prompt)
+            self.assertNotIn(str(sessions.transcript(parent)), prompt)
+            active.update(write_codex(cwd))
+            return active["id"], "ready"
+
+        def claude(cwd, *args, batch=False, capture=False, prompt=None):
+            if prompt:
+                self.assertIn(transfer, prompt)
+                self.assertNotIn(transfer, args)
+                self.assertNotIn(str(sessions.transcript(parent)), prompt)
+                self.assertNotIn("--resume", args)
+                active.update(cwd=str(cwd), id=args[args.index("--session-id") + 1],
+                              agent="claude", project=sessions.encode(cwd))
+                self.write_session(active)
+            elif not capture:
+                return self.agent(cwd, *args, batch=batch)
+            return json.dumps(dict(subtype="success", result=transfer))
+
+        def integrate(ref, prompt, directories, **kwargs):
+            self.assertEqual(ref["id"], parent["id"])
+            self.assertEqual(sessions.owner(ref), source)
+            report = Path(directories[0]) / "handover.md"
+            self.assertEqual(report.read_text(), transfer)
+            self.assertFalse(report.with_name("recent.json").exists())
+            self.assertNotIn(str(sessions.transcript(active)), prompt)
+            cmd = next(line for line in prompt.splitlines() if line.startswith("git -C "))
+            subprocess.run(shlex.split(cmd), check=True, capture_output=True,
+                           env=dict(os.environ, GIT_MERGE_AUTOEDIT="no"))
+
+        with patch.object(sessions, "codex_turn", codex), patch.object(sessions, "claude", claude):
+            with patch("builtins.input", side_effect=args), patch.object(sessions, "open_agent") as opened:
+                sessions.session_action(kind, dict(parent, child_agent=target))
+            opened.assert_called_once_with(active)
+            child = next(row for row in self.rows() if row["id"] == active["id"])
+            self.assertEqual(child["depth"], 1)
+            self.assertEqual(sessions.owner(child), target)
+            link = child["link"]
+            self.assertEqual(sessions.owner(link["parent"]), source)
+            self.assertIn("[" + sessions.AGENTS[target] + "]", sessions.tree_row(child, 80))
+            root = Path(child["cwd"])
+            (root / ("code" if kind == "subtree" else "src/lib/code")).write_text("integrated\n")
+            sessions.git(root, "commit", "-qam", "implement")
+            plan = sessions.merge_plan(link)
+            with patch("builtins.input", return_value="n"), patch.object(sessions, "open_agent") as opened:
+                sessions.merge_session(child, plan)
+            opened.assert_not_called()
+            self.assertEqual(sessions.git(self.repo, "rev-parse", "HEAD"), plan.target_head)
+            with patch("builtins.input", return_value="y"), patch.object(sessions, "open_agent", integrate):
+                sessions.merge_session(child, plan)
+            self.assertEqual(link["last_merge"], plan.tip)
+            self.assertEqual((self.repo / "src/lib/code").read_text(), "integrated\n")
+
+    def test_claude_to_codex_branch_and_back(self):
+        self.exercise("claude", "codex", "branch")
+
+    def test_codex_to_claude_subtree_and_back(self):
+        self.exercise("codex", "claude", "subtree")
