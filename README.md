@@ -48,6 +48,7 @@ list-sessions <project>      # a project folder name, or a path whose project is
 list-sessions -f | --full    # full session ids (copy/paste into `claude --resume`)
 list-sessions -r | --recap   # add a recap line: active span, idle time, last prompt
 list-sessions -i | --interactive   # browse, fork, branch, split subtrees and merge
+list-sessions -ai            # browse all projects interactively (-a -i)
 list-sessions -h | --help
 ```
 
@@ -68,7 +69,7 @@ get context, not just the last message.
   When Claude exits, your shell is still in its original directory.
 - `p` prints a resume command for an existing session without launching Claude.
 
-Use `list-sessions -i --all` to browse every project. To return to a branch,
+Use `list-sessions -ai` (or `-ia`) to browse every project. To return to a branch,
 press `t`, highlight the branch and press `Enter`. Claude opens in its worktree.
 
 ### Visual branch tree

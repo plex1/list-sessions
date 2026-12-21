@@ -15,6 +15,7 @@ Usage:
     list-sessions -f | --full    # show full session ids (for copy/paste into --resume)
     list-sessions -r | --recap   # add a recap line: active span, idle time, last prompt
     list-sessions -i | --interactive  # browse, fork, branch, split subtrees and merge
+    list-sessions -ai            # browse all projects interactively (-a -i)
     list-sessions -h | --help    # this help
 
 The "launch dir" column is the directory Claude Code was started in -- the one
@@ -823,10 +824,20 @@ def resolve_pdir(target):
     return pdir
 
 
+def expand_short_options(argv):
+    """All short options are flags, so -ai and -ia can share the normal parser."""
+    for arg in argv:
+        if re.fullmatch(r"-[afirh]{2,}", arg):
+            for flag in arg[1:]:
+                yield "-" + flag
+        else:
+            yield arg
+
+
 def main(argv) -> int:
     full_id = show_all = recap = interactive = False
     target = None
-    for a in argv:
+    for a in expand_short_options(argv):
         if a in ("-a", "--all"):
             show_all = True
         elif a in ("-f", "--full", "--full-id"):
@@ -860,7 +871,7 @@ def main(argv) -> int:
         projects = project_dirs if show_all else [resolve_pdir(target)]
         metas = interactive_rows(projects, show_all)
         if not metas:
-            print("No sessions found. Try list-sessions -i --all", file=sys.stderr)
+            print("No sessions found. Try list-sessions -ai", file=sys.stderr)
             return 1
         try:
             with interactive_terminal():

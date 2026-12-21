@@ -45,6 +45,21 @@ class SessionFixture(unittest.TestCase):
 
 
 class SessionTests(SessionFixture):
+    def test_combined_flags_browse_all_projects(self):
+        other = self.repo.parent / "other"
+        self.write_session(dict(id=str(uuid.uuid4()), cwd=str(other),
+                                project=sessions.encode(other)))
+        for flags in (["-ai"], ["-ia"], ["-a", "-i"], ["--interactive", "--all"]):
+            with self.subTest(flags=flags), patch.object(sessions, "run_interactive", return_value=None) as picker:
+                self.assertEqual(sessions.main(flags), 0)
+                rows = picker.call_args.args[0]
+                self.assertEqual({row["cwd"] for row in rows}, {str(self.repo), str(other)})
+
+    def test_invalid_combined_flag_is_rejected(self):
+        with patch("builtins.print"), patch.object(sessions, "run_interactive") as picker:
+            self.assertEqual(sessions.main(["-aix"]), 2)
+        picker.assert_not_called()
+
     def test_enter_resumes_in_launch_directory(self):
         row = self.rows()[0]
         original = Path.cwd()
