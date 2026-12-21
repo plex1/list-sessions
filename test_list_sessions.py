@@ -23,6 +23,9 @@ CHILD_RESULT = json.dumps(dict(type="result", subtype="success", is_error=False,
 
 class SessionFixture(unittest.TestCase):
     def setUp(self):
+        environment = patch.dict(os.environ, HERDR_ENV="")
+        environment.start()
+        self.addCleanup(environment.stop)
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         root = Path(temp.name).resolve()
@@ -91,7 +94,7 @@ class SessionTests(SessionFixture):
         sessions.save_link(link)
         with patch.object(sessions, "launch_child") as launch:
             sessions.session_action("resume", self.rows()[1])
-        launch.assert_called_once_with(link)
+        launch.assert_called_once_with(link, worker=None)
 
     def test_missing_directory_does_not_launch_elsewhere(self):
         row = dict(self.parent, cwd=str(self.repo / "missing"))

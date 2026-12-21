@@ -45,6 +45,7 @@ list-sessions -f | --full    # full session IDs
 list-sessions -r | --recap   # add a recap line: active span, idle time, last prompt
 list-sessions -i | --interactive   # browse, fork, branch, split subtrees and merge
 list-sessions -ai            # browse all projects interactively (-a -i)
+list-sessions -i --no-herdr  # use the original same-terminal workflow inside Herdr
 list-sessions -h | --help
 ```
 
@@ -72,6 +73,45 @@ prompts. Use `list-sessions -ai` (or `-ia`) to browse every project.
 - `a` switches the **child agent** shown in the footer for the next `n`, `f`, `b`
   or `s`. Moving to another row restores the default, the highlighted agent.
   The command-line flag `-a` means all projects.
+
+### Keep the picker open in Herdr
+
+[Herdr](https://herdr.dev/) is optional. In a regular terminal, or if its CLI
+or socket is unavailable at startup, the picker keeps the original behavior.
+It launches the agent in the same terminal and exits when the agent returns.
+Use `--no-herdr` to force that behavior anywhere.
+
+Inside Herdr, run `list-sessions -i` once in a dedicated tab. The picker
+stays open while you work in other tabs. For example, with the picker in
+tab 1 and [Herdr's default shortcuts](https://herdr.dev/tui/docs/config-reference/),
+
+1. Press `t` and highlight your development session. Press `Enter` to focus
+   its existing agent or open it in a new tab.
+2. Press `Ctrl+B`, release it, then press `1` to return to the picker.
+   Use the picker's actual tab number if it isn't the first tab.
+3. Press `a` if you want to switch agents, then `b`. Choose the repository,
+   name the branch and confirm the plan in the new tab. The same pattern
+   works with `f`, `n` and `s`.
+4. Switch back to the picker while the agent works. The list and tree
+   refresh about every three seconds. Press `r` to refresh immediately.
+   The picker keeps your selection and tree settings.
+5. Select a child and press `m` when the agents are ready. Review the plan
+   in the merge tab. The picker focuses an idle parent and sends it the
+   review request, or opens the parent in the merge tab if it is closed.
+   Leave the merge tab open until the handover and Git checks finish.
+   A busy or blocked parent must finish before it can receive a merge.
+
+`Ctrl+B` then `p` or `n` moves to the previous or next tab. Pressing `q`
+in the picker leaves agents running. The picker never closes your tabs.
+When an agent exits or you cancel, its tab returns to the shell. The `p`
+key inside the picker still prints a resume command and exits.
+
+The status column shows Herdr's reported agent state, such as `Working`,
+`Blocked`, `Idle` or `Done`. `Open` means a tracked tab has no reported
+agent state yet. `Closed` means the picker found no matching live session.
+Herdr can omit session IDs for some externally started agents. The picker
+tracks its own launches in that case. For other tabs, it needs an agent and
+session ID match. Two conversations can share the same directory.
 
 ### Start inside a nested repository
 
@@ -203,8 +243,10 @@ The first confirmation starts the workflow. Declining it starts no agent.
 At the cross-agent handover preview, press `Enter` or type `n` to cancel.
 The destination receives nothing and the picker stops before setting up a
 new worktree or starting a merge. The source has already generated the
-summary. Claude saves that turn in the source conversation. Codex uses a
-temporary read-only fork. Agent turns can count toward usage on each account.
+summary. In Herdr, Claude uses a temporary fork to avoid writing to the
+open conversation. In same-terminal mode, Claude saves the turn in the source
+conversation. Codex uses a temporary read-only fork. Agent turns can count
+toward usage on each account.
 
 #### Choose the repository first
 
@@ -234,7 +276,7 @@ in the same relative location in the new worktree.
    Review the commands and confirm with `y`.
 2. Claude opens a fork on `sessions/parser`. The worktree root contains the
    contents of `src/parser`. Ask Claude to make, test and commit the change.
-3. To try a variation, run the picker again, highlight `parser` and press `b`.
+3. To try a variation, return to the picker, highlight `parser` and press `b`.
    Accept the current repository and name the branch `fast-path`. Its context
    includes the parser conversation and the main session ID and transcript path.
 4. Select `fast-path` and press `m` to merge into `parser`. Then select
@@ -353,7 +395,7 @@ Use `b` when you need a separate checkout.
    `spire-hdl` as the repository, name the branch `to-mlir`, confirm the
    plan and review the handover. Approve sharing to create the worktree
    and open Codex there. Ask Codex to implement, test and commit the translator.
-3. Run the picker again and press `t`. Highlight `to-mlir`, press `a` for
+3. Return to the picker and open the tree with `t`. Highlight `to-mlir`, press `a` for
    Claude, then `f`. Name the fork `architecture-review` and approve the
    handover. Ask Claude to review without editing. A fork shares the files
    in the translator worktree.

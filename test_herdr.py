@@ -1,0 +1,178 @@
+"""Offline Herdr protocol and plain terminal regression tests."""
+import curses
+import json
+import os
+import shlex
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+import test_list_sessions as base
+
+sessions = base.sessions
+
+
+def pane(number, ref=None, status="unknown"):
+    data = dict(workspace_id="w1", tab_id=f"w1:t{number}", pane_id=f"w1:p{number}",
+                terminal_id=f"term_{number}", agent_status=status)
+    if ref:
+        agent = sessions.owner(ref)
+        data.update(agent=agent, agent_session=dict(agent=agent, kind="id", value=ref["id"]))
+    return data
+
+
+class HerdrTests(base.SessionFixture):
+    def setUp(self):
+        super().setUp()
+        env = patch.dict(os.environ, HERDR_ENV="1", HERDR_PANE_ID="w1:p1",
+                         HERDR_WORKSPACE_ID="w1", HERDR_TAB_ID="w1:t1")
+        env.start()
+        self.addCleanup(env.stop)
+        self.panes = [pane(1)]
+        self.calls = []
+
+        def cli(*args, **kwargs):
+            self.calls.append(args)
+            if args[:2] == ("pane", "list"):
+                return dict(panes=self.panes)
+            if args[:2] == ("tab", "create"):
+                self.panes.append(pane(2))
+                return dict(root_pane=self.panes[-1])
+            return {}
+
+        api = patch.object(sessions, "herdr", side_effect=cli)
+        self.api = api.start()
+        self.addCleanup(api.stop)
+
+    def test_plain_terminal_missing_binary_and_unavailable_server(self):
+        row = self.rows()[0]
+        with patch.object(sessions, "open_agent") as opened, \
+                patch.object(sessions, "run_interactive", return_value=("resume", row)) as ui, \
+                patch("sys.stdin.isatty", return_value=True), patch("sys.stdout.isatty", return_value=True), \
+                patch("shutil.which", return_value=None) as binary:
+            for inside, executable, args in (("1", None, ["-ai"]), ("", "herdr", ["-ai"]),
+                                            ("1", "herdr", ["-ai", "--no-herdr"]),
+                                            ("1", "herdr", ["-ai"])):
+                os.environ["HERDR_ENV"] = inside
+                binary.return_value = executable
+                self.api.side_effect = sessions.SessionError("socket unavailable")
+                self.assertEqual(sessions.main(args), 0)
+                self.assertIsNone(ui.call_args.kwargs["tabs"])
+                self.assertEqual(opened.call_args.args[0]["id"], self.parent["id"])
+            self.assertEqual(opened.call_count, 4)
+            self.api.assert_called_once_with("pane", "list")
+
+    def test_focus_only_matches_agent_and_session(self):
+        self.panes.extend([pane(2, dict(self.parent, agent="codex"), "working"),
+                           pane(3, self.parent, "idle")])
+        tabs = sessions.Herdr()
+        self.assertEqual(tabs.status(self.parent), "Idle")
+        self.assertEqual(tabs.status(dict(self.parent, agent="codex")), "Working")
+        tabs.dispatch("resume", self.parent)
+        self.assertEqual(self.calls[-1], ("agent", "focus", "w1:p3"))
+        self.assertFalse(any(c[:2] == ("tab", "create") for c in self.calls))
+
+    def test_job_is_bound_to_new_terminal_and_cleans_up(self):
+        tabs = sessions.Herdr()
+        tabs.dispatch("resume", self.rows()[0])
+        create, run, focus = self.calls[-3:]
+        self.assertIn("--no-focus", create)
+        self.assertEqual(run[:3], ("pane", "run", "w1:p2"))
+        self.assertNotIn("review changes", run[3])
+        self.assertEqual(focus, ("tab", "focus", "w1:t2"))
+        token = shlex.split(run[3])[-1]
+        job = tabs.marker.parent / (token + ".job")
+        self.assertEqual(job.stat().st_mode & 0o777, 0o600)
+        self.assertNotIn("review changes", job.read_text())
+        with self.assertRaises(sessions.SessionError):
+            sessions.run_herdr_job(token)
+        tabs.dispatch("resume", self.parent)
+        self.assertEqual(self.calls[-1], focus)
+        self.assertEqual(len(self.panes), 2)
+
+        def open_session(ref):
+            self.assertEqual(ref["id"], self.parent["id"])
+            self.assertFalse(job.exists())
+            self.assertEqual(sessions.tracked_key(self.panes[1]), sessions.session_key(ref))
+            tabs.poll()
+            self.assertEqual(tabs.status(ref), "Open")
+
+        with patch.dict(os.environ, HERDR_PANE_ID="w1:p2", HERDR_TAB_ID="w1:t2"), \
+                patch.object(sessions, "open_agent", side_effect=open_session) as opened:
+            self.assertEqual(sessions.main(["--herdr-job", token]), 0)
+            opened.assert_called_once()
+        self.assertFalse(sessions.tab_state("term_2").exists())
+        tabs.poll()
+        self.assertEqual(tabs.status(self.parent), "Closed")
+
+    def test_tab_creation_failure_never_runs_in_existing_pane(self):
+        tabs = sessions.Herdr()
+        self.api.side_effect = lambda *args: dict(panes=self.panes, root_pane=self.panes[0])
+        with self.assertRaises(sessions.SessionError):
+            tabs.dispatch("resume", self.parent)
+        self.assertFalse(any(c.args[:2] == ("pane", "run") for c in self.api.call_args_list))
+
+    def test_persistent_tree_refresh_and_quit(self):
+        rows = self.rows()
+        self.panes.append(pane(2, self.parent, "working"))
+        tabs = sessions.Herdr()
+        screen = Mock()
+        screen.getmaxyx.return_value = (24, 105)
+        screen.getch.side_effect = [ord("t"), ord("d"), 10, ord("r"), ord("q")]
+        reload_rows = Mock(return_value=self.rows())
+        with patch("sys.stdin.isatty", return_value=True), patch("sys.stdout.isatty", return_value=True), \
+                patch.object(curses, "wrapper", lambda draw: draw(screen)), patch.object(curses, "curs_set"):
+            self.assertIsNone(sessions.run_interactive(rows, tabs=tabs, reload_rows=reload_rows))
+        self.assertIn(("agent", "focus", "w1:p2"), self.calls)
+        self.assertTrue(reload_rows.called)
+        drawn = [c.args[2] for c in screen.addstr.call_args_list]
+        self.assertTrue(any("Working" in line and "○" in line for line in drawn))
+        self.assertGreaterEqual(sum("📁" in line for line in drawn), 2)
+
+    def test_busy_parent_never_receives_merge(self):
+        self.panes.append(pane(2, self.parent, "working"))
+        link = sessions.new_link(self.parent, "independent", "tests")
+        tabs = sessions.Herdr()
+        with self.assertRaisesRegex(sessions.SessionError, "not idle"):
+            tabs.dispatch("merge", dict(link["child"], link=link))
+        with self.assertRaises(sessions.SessionError):
+            tabs.prompt_parent(self.parent, "task")
+        self.assertTrue(all(c == ("pane", "list") for c in self.calls))
+
+    def test_idle_parent_handover_lives_through_prompt(self):
+        self.panes.append(pane(2, self.parent, "idle"))
+        link = sessions.new_link(self.parent, "independent", "review")
+        sessions.save_link(link)
+        self.write_session(link["child"])
+        tabs = sessions.Herdr()
+        run = self.api.side_effect
+        reports = []
+
+        def inspect(*args, **kwargs):
+            if args[:2] == ("agent", "prompt"):
+                self.assertEqual(args[2], "w1:p2")
+                self.assertIn("--wait", args)
+                self.assertNotIn(base.HANDOVER, args[3])
+                report = Path(args[3].split("@", 1)[1].split(".md", 1)[0] + ".md")
+                self.assertEqual(report.read_text(), base.HANDOVER)
+                reports.append(report)
+            return run(*args, **kwargs)
+
+        self.api.side_effect = inspect
+        with patch.object(sessions, "claude", return_value=base.CHILD_RESULT) as agent, \
+                patch.object(sessions, "open_agent") as opened:
+            sessions.merge_session(self.rows()[1], sessions.MergePlan(), worker=tabs)
+        self.assertIn("--no-session-persistence", agent.call_args.args)
+        self.assertIn(("agent", "focus", "w1:p2"), self.calls)
+        opened.assert_not_called()
+        self.assertEqual(len(reports), 1)
+        self.assertFalse(reports[0].exists())
+
+    def test_refresh_reads_only_changed_transcripts(self):
+        with patch.object(sessions, "parse", wraps=sessions.parse) as parse:
+            self.rows()
+            self.rows()
+            self.assertEqual(parse.call_count, 1)
+            with sessions.transcript(self.parent).open("a") as log:
+                print(json.dumps(dict(type="user", message=dict(content="new turn"))), file=log)
+            self.assertEqual(self.rows()[0]["last_prompt"], "new turn")
+            self.assertEqual(parse.call_count, 2)
