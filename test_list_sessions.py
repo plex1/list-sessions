@@ -17,6 +17,9 @@ spec = importlib.util.spec_from_loader(loader.name, loader)
 sessions = importlib.util.module_from_spec(spec)
 loader.exec_module(sessions)
 
+HANDOVER = "## Decisions\nKept the public API.\n## Tests\nTwo passed."
+CHILD_RESULT = json.dumps(dict(type="result", subtype="success", is_error=False, result=HANDOVER))
+
 
 class SessionFixture(unittest.TestCase):
     def setUp(self):
@@ -144,8 +147,20 @@ class SessionTests(SessionFixture):
         self.assertIn(child["id"], args)
         self.assertIn(main["id"], args[args.index("--append-system-prompt") + 1])
         self.write_session(child)
-        def inspect_merge(cwd, *args):
+        def inspect_merge(cwd, *args, batch=False, capture=False):
+            if batch:
+                self.assertTrue(capture)
+                self.assertEqual(cwd, child["cwd"])
+                self.assertEqual(args[args.index("--resume") + 1], child["id"])
+                self.assertEqual(args[args.index("--tools") + 1], "")
+                self.assertIn("--strict-mcp-config", args)
+                self.assertIn("failed approaches", args[-1])
+                return CHILD_RESULT
             excerpt = Path(args[args.index("--add-dir") + 1]) / "recent.json"
+            report = excerpt.with_name("handover.md")
+            self.assertEqual(report.read_text(), HANDOVER)
+            self.assertIn(str(report), args[-1])
+            self.assertNotIn(HANDOVER, args[-1])
             self.assertIn("tests passed", excerpt.read_text())
             self.assertNotIn("private", excerpt.read_text())
             self.assertIn(str(excerpt), args[-1])
@@ -153,12 +168,40 @@ class SessionTests(SessionFixture):
         with patch.object(sessions, "claude", side_effect=inspect_merge) as agent, patch(
                 "builtins.input", return_value="y"):
             sessions.session_action("merge", self.rows()[1])
+        self.assertEqual(agent.call_count, 2)
+        self.assertTrue(agent.call_args_list[0].kwargs["batch"])
         cwd, *args = agent.call_args.args
         self.assertEqual(args[:2], ["--resume", main["id"]])
         self.assertIn(child["id"], args[-1])
         self.assertNotIn("tests passed", args[-1])
         self.assertFalse(Path(args[args.index("--add-dir") + 1]).exists())
         self.assertIn("Conversation only", args[-1])
+
+    def test_invalid_handover_stops_before_parent(self):
+        link = sessions.new_link(self.parent, "fork", "review")
+        sessions.save_link(link)
+        self.write_session(link["child"])
+        row = self.rows()[1]
+        for response in ("", "bad JSON", "null", '{"subtype":"success","result":" "}',
+                         '{"subtype":"success","is_error":true,"result":"failed"}',
+                         '{"subtype":"error_max_turns","result":"partial"}'):
+            with self.subTest(response=response), patch.object(
+                    sessions, "claude", return_value=response) as agent:
+                with self.assertRaisesRegex(sessions.SessionError, "handover"):
+                    sessions.merge_session(row, sessions.MergePlan())
+                agent.assert_called_once()
+        with patch.object(sessions, "claude", side_effect=sessions.SessionError("failed")) as agent:
+            with self.assertRaises(sessions.SessionError):
+                sessions.merge_session(row, sessions.MergePlan())
+            agent.assert_called_once()
+
+    def test_cancel_merge_skips_both_agents(self):
+        link = sessions.new_link(self.parent, "fork", "review")
+        sessions.save_link(link)
+        self.write_session(link["child"])
+        with patch("builtins.input", return_value="n"), patch.object(sessions, "claude") as agent:
+            sessions.session_action("merge", self.rows()[1])
+        agent.assert_not_called()
 
     def test_cancel(self):
         with patch.object(sessions, "claude") as agent, patch(
@@ -172,8 +215,9 @@ class SessionTests(SessionFixture):
         sessions.save_link(link)
         self.write_session(link["child"])
         sessions.transcript(self.parent).unlink()
-        with patch.object(sessions, "claude") as agent:
+        with patch.object(sessions, "claude", return_value=CHILD_RESULT) as agent:
             sessions.merge_session(self.rows()[0], sessions.MergePlan())
+        self.assertEqual(agent.call_count, 2)
         self.assertIn("--fork-session", agent.call_args.args)
         self.assertEqual(agent.call_args.args[2], link["child"]["id"])
 
@@ -204,14 +248,21 @@ class GitTests(SessionFixture):
         sessions.git(repo, "add", ".")
         sessions.git(repo, "commit", "-qm", "initial")
 
-    def agent(self, cwd, *args, batch=False):
+    def agent(self, cwd, *args, batch=False, capture=False):
         # Stand in for Claude. Run only the precise command the agent received.
+        if capture:
+            self.assertTrue(batch)
+            self.assertIn(sessions.git(cwd, "rev-parse", "HEAD"), args[-1])
+            self.assertIn(sessions.git(cwd, "branch", "--show-current"), args[-1])
+            return CHILD_RESULT
         if batch:
             helper = args[args.index("--allowedTools") + 1][5:-1]
             self.assertIn(helper, args[-1])
             self.assertIn("dontAsk", args)
             subprocess.run([helper], cwd=cwd, check=True, capture_output=True)
         else:
+            report = Path(args[args.index("--add-dir") + 1]) / "handover.md"
+            self.assertEqual(report.read_text(), HANDOVER)
             command = next(line for line in args[-1].splitlines() if line.startswith("git -C "))
             subprocess.run(shlex.split(command), cwd=cwd, check=True, capture_output=True,
                            env=dict(os.environ, GIT_MERGE_AUTOEDIT="no"))
@@ -330,8 +381,8 @@ class GitTests(SessionFixture):
             sessions.merge_plan(link)
         sessions.git(path.parent, "commit", "-qam", "change")
         plan = sessions.merge_plan(link)
-        with patch.object(sessions, "claude"):
-            with self.assertRaises(sessions.SessionError):
+        with patch.object(sessions, "claude", return_value=CHILD_RESULT):
+            with self.assertRaisesRegex(sessions.SessionError, "Merge incomplete"):
                 sessions.merge_session(self.rows()[1], plan)
         sessions.git(self.repo, "checkout", "-qb", "other")
         with self.assertRaises(sessions.SessionError):
@@ -349,6 +400,21 @@ class GitTests(SessionFixture):
                 sessions.SessionError, "plan changed"):
             sessions.merge_session(self.rows()[1], plan)
         agent.assert_not_called()
+
+    def test_source_changes_during_handover(self):
+        link = self.create(self.parent, "branch", "race")
+        sessions.git(link["worktree"], "commit", "-qm", "first", "--allow-empty")
+        plan = sessions.merge_plan(link)
+
+        def concurrent_commit(*args, **kwargs):
+            sessions.git(link["worktree"], "commit", "-qm", "second", "--allow-empty")
+            return CHILD_RESULT
+
+        with patch.object(sessions, "claude", side_effect=concurrent_commit) as agent:
+            with self.assertRaisesRegex(sessions.SessionError, "changed during handover"):
+                sessions.merge_session(self.rows()[1], plan)
+        agent.assert_called_once()
+        self.assertEqual(sessions.git(self.repo, "rev-parse", "HEAD"), plan.target_head)
 
     def test_agent_did_not_create_worktree(self):
         link = sessions.new_link(self.parent, "branch", "test")

@@ -102,7 +102,7 @@ in different directories.
 | `f` | Fork the conversation in the same directory. Both sessions share files. |
 | `b` | Fork into a new Git branch and worktree containing the full repository. |
 | `s` | Split a tracked directory into its own Git branch and worktree, then fork there. |
-| `m` | Merge the selected child into its immediate parent, including its Git changes when applicable. |
+| `m` | Ask the child for a handover, then open the parent for review and integration. |
 
 These keys start Claude Code directly. Use a recent, authenticated Claude Code CLI with
 `--fork-session` and `--session-id`. Git actions also need a POSIX shell, Git
@@ -152,16 +152,32 @@ repository's submodule pointer stays unchanged.
   Subtrees use `git subtree split --rejoin`, which can add a history-only
   commit to the parent branch. The picker checks the resulting branch, file
   tree and ancestry before starting the interactive fork.
-- **Merge** resumes the parent conversation and asks Claude to read a private
-  temporary excerpt of the child's last 12 text turns and consult the full
-  transcript as needed. If the parent transcript has expired, Claude forks the
-  child into the parent's directory. Claude reconciles decisions and outstanding
-  work in its reply. The original transcripts stay separate.
-- For Git changes, Claude reviews the selected commit, runs `git merge --no-ff`
-  or `git subtree merge`, handles conflicts and runs relevant tests. The picker
-  checks the target history when Claude exits and shows the last verified
-  merged commit in the preview. A plain fork or an already integrated commit
-  gets a conversation-only merge.
+
+#### What happens when you press `m`
+
+Select the child and review the proposed merge. One confirmation starts
+both agents in sequence, including for conversation-only merges.
+
+1. **Child handover.** Claude resumes the child for one extra turn with
+   tools disabled. It uses the available conversation history to summarize
+   objectives, changes, key files, design decisions and rationale, failed
+   approaches, test results, limitations and integration recommendations.
+   This turn uses your Claude account. It does not run tests or change code.
+2. **Parent review.** The picker checks the merge plan again. It stops if
+   the handover fails, is empty or the plan has changed. Otherwise, Claude
+   resumes the parent, compares the handover with the parent's objectives
+   and can consult the child's last 12 text turns and full transcript.
+   If the parent transcript has expired, Claude forks the child conversation
+   in the parent's directory.
+3. **Integration and validation.** For Git changes, the parent agent reviews
+   the diff, runs `git merge --no-ff` or `git subtree merge` if safe, handles
+   conflicts and runs relevant tests. Plain forks and commits already in
+   the target history skip the Git merge.
+4. **Parent summary.** Claude records decisions, lessons learned, verified
+   results, remaining risks and next steps in its reply. The conversations
+   stay separate. The picker removes the temporary handover and excerpt
+   files when the parent exits. For Git merges, it checks the target history
+   and shows the last verified merged commit in the preview.
 
 Git actions require clean checkouts. Commit changes in the child
 before merging. The picker checks both checkouts and stops if either tip
