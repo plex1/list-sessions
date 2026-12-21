@@ -20,11 +20,12 @@ t toggles the branch tree. In the tree, ← jumps to the parent and → to the f
 Press d in the tree to show or hide launch directories. The preview shows
 the default branch repository, Git state and any recorded merge destination.
 On short screens, Tab cycles through additional preview details.
-f forks a conversation in place, b branches into a Git worktree, s splits a
-tracked subtree into a worktree, and m asks the child for a handover before
-the parent reviews and merges the work.
-Press a to switch the child agent (Claude or Codex) for f, b or s.
-Switching agents requires confirming a handover preview before sharing.
+n starts an independent conversation in the same directory, with no inherited
+history or handover. f forks the conversation in place. b creates a Git
+worktree and s splits a tracked subtree into its own worktree.
+m asks the child for a handover before the parent reviews and merges the work.
+Press a to switch the child agent (Claude or Codex) for n, f, b or s.
+Cross-agent handovers require confirmation. Independent sessions skip this on creation.
 Enter resumes the original agent and m always returns to the recorded parent.
 For b and s, choose a repository or submodule before entering the name.
 By default -i shows local sessions and their linked families. Inside Git,
@@ -172,6 +173,8 @@ def parse(jsonl: Path, keep_prompts: int = 0):
 
 CODEX_HOME = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").resolve()
 AGENTS = {"claude": "Claude", "codex": "Codex"}
+SHARED_KINDS = ("fork", "independent")
+WORKTREE_KINDS = ("branch", "subtree")
 
 
 def owner(ref):
@@ -380,7 +383,7 @@ def collect(pdir: Path, keep_prompts: int = 0, codex=None):
     return metas
 
 
-# One small sidecar per fork. No writes to Claude's transcript files.
+# One small sidecar per child. No writes to Claude's transcript files.
 def state_dir():
     return ROOT.parent / "list-sessions"
 
@@ -413,7 +416,7 @@ def load_links():
     for path in state_dir().glob("*.json"):
         try:
             link = json.loads(path.read_text())
-            if link["kind"] not in ("fork", "branch", "subtree"):
+            if link["kind"] not in SHARED_KINDS + WORKTREE_KINDS:
                 raise ValueError("unknown kind")
             for key in ("child", "parent", "main"):
                 ref = link[key]
@@ -423,7 +426,7 @@ def load_links():
                     raise ValueError("invalid session reference")
             if path.stem != link["child"]["id"] or not isinstance(link["name"], str):
                 raise ValueError("invalid session link")
-            if link["kind"] != "fork":
+            if link["kind"] in WORKTREE_KINDS:
                 for key in ("repo", "worktree", "branch", "target", "base", "prefix"):
                     if not isinstance(link[key], str):
                         raise ValueError("invalid Git metadata")
@@ -495,7 +498,7 @@ def interactive_rows(projects, show_all=False, *, local_dir=None, repo=None, cod
         if sid not in rows:
             if link.get("started"):
                 continue  # Respect transcript deletion or expiry.
-            rows[sid] = dict(link["child"], title="Enter to start fork", pending=True,
+            rows[sid] = dict(link["child"], title="Enter to start session", pending=True,
                              last=None, n=0, prompts=[], _span="?", _idle="?")
         row = rows[sid]
         row["link"] = link
@@ -671,7 +674,7 @@ def new_link(row, kind, name, prefix="", directory=None):
     child = dict(parent, id=str(uuid.uuid4()), agent=row.get("child_agent", parent["agent"]))
     link = dict(kind=kind, name=name, child=child, parent=parent,
                 main=row.get("link", {}).get("main", parent))
-    if kind == "fork":
+    if kind in SHARED_KINDS:
         return link
     directory = Path(directory or cwd).resolve()
     repo = Path(git(directory, "rev-parse", "--show-toplevel")).resolve()
@@ -937,16 +940,49 @@ def describe(ref, viewer=None):
     return f'{label} ({transcript(ref)})'
 
 
+def launch_codex_child(link, prompt, source=None):
+    parent, child = link["parent"], link["child"]
+    # Codex allocates its own thread ID. Keep the pending link until the
+    # new rollout is verified and the final sidecar has been saved.
+    pending = state_dir() / (child["id"] + ".json")
+    sid, _ = codex_turn(child["cwd"], prompt, fork=source)
+    if (sid == parent["id"] or (state_dir() / (sid + ".json")).exists()
+            or not any(key == sid and Path(cwd).resolve() == Path(child["cwd"]).resolve()
+                       for key, cwd, _ in codex_files())):
+        raise SessionError("Cannot verify the new Codex thread and directory.")
+    child["id"] = sid
+    link["started"] = True
+    save_link(link)
+    pending.unlink(missing_ok=True)
+    open_agent(child)
+
+
+def launch_child(link, handover=None):
+    if link["kind"] != "independent":
+        return launch_fork(link, handover)
+
+    # Keep the relationship solely in the local sidecar. Even a same-agent
+    # independent session must never receive a parent ID, transcript or summary.
+    child = link["child"]
+    if owner(child) == "codex":
+        # Codex assigns its own ID on the first turn.
+        return launch_codex_child(link, "Reply only 'Ready' and wait for my task. Do not use tools or read files.")
+    claude(child["cwd"], "--session-id", child["id"], "--name", link["name"])
+    if transcript(child).is_file():
+        link["started"] = True
+        save_link(link)
+
+
 def launch_fork(link, handover=None):
     parent, child = link["parent"], link["child"]
     if not transcript(parent).is_file():
         raise SessionError("The parent transcript is missing. Cannot fork it.")
-    if link["kind"] != "fork":
+    if link["kind"] in WORKTREE_KINDS:
         clean_head(link["worktree"], link["branch"])
     context = (f'You are the {link["kind"]} session {link["name"]}. '
                f'Main session reference: {describe(link["main"], child)}. '
                f'Immediate parent: {describe(parent, child)}. Your working directory is {child["cwd"]}. ')
-    if link["kind"] != "fork":
+    if link["kind"] in WORKTREE_KINDS:
         context += (f'Work only in {link["worktree"]} on {link["branch"]}. '
                     f'This corresponds to {link["prefix"] or "the full repository"} '
                     f'on {link["target"]}. Do not change the parent checkout. ')
@@ -961,21 +997,8 @@ def launch_fork(link, handover=None):
                   "Do not run tools or open the source transcript.\n\n" + handover)
 
     if owner(child) == "codex":
-        # Codex allocates its own thread ID. Keep the pending link until the
-        # new rollout is verified and the final sidecar has been saved.
-        pending = state_dir() / (child["id"] + ".json")
         source = None if cross_agent(link) else parent["id"]
-        sid, _ = codex_turn(child["cwd"], context + start, fork=source)
-        if (sid == parent["id"] or (state_dir() / (sid + ".json")).exists()
-                or not any(key == sid and Path(cwd).resolve() == Path(child["cwd"]).resolve()
-                           for key, cwd, _ in codex_files())):
-            raise SessionError("Cannot verify the new Codex thread and worktree.")
-        child["id"] = sid
-        link["started"] = True
-        save_link(link)
-        pending.unlink(missing_ok=True)
-        open_agent(child)
-        return
+        return launch_codex_child(link, context + start, source)
     if cross_agent(link):
         # Feed the approved handover through stdin, keeping it out of argv.
         output = claude(child["cwd"], "-p", "--session-id", child["id"], "--name", link["name"],
@@ -1002,7 +1025,7 @@ class MergePlan(NamedTuple):
 
 
 def merge_plan(link):
-    if link["kind"] == "fork":
+    if link["kind"] in SHARED_KINDS:
         return MergePlan()
     repo, source = link["repo"], link["worktree"]
     target_head = clean_head(repo, link["target"])
@@ -1025,8 +1048,9 @@ def merge_plan(link):
 def child_handover(link, plan):
     """Resume the child for one tool-free turn before launching the parent."""
     child = link["child"]
-    task = (f'Prepare a development handover for session {link["name"]} '
-            f'to its parent {link["parent"]["id"]} (main {link["main"]["id"]}). ')
+    task = f'Prepare a development handover for session {link["name"]}. '
+    if link["kind"] != "independent":
+        task += f'Parent {link["parent"]["id"]} (main {link["main"]["id"]}). '
     if plan.tip:
         task += (f'Child branch {link["branch"]}, base {link["base"]}, tip {plan.tip}. '
                  f'Target {link["target"]} at {plan.target_head}. ')
@@ -1112,7 +1136,7 @@ def merge_session(row, plan):
 def session_action(action, row):
     if action == "resume":
         if row.get("pending"):
-            launch_fork(row["link"])
+            launch_child(row["link"])
             return
         cwd = row.get("cwd")
         if not cwd and row["project"] == encode(os.getcwd()):
@@ -1123,7 +1147,7 @@ def session_action(action, row):
         return
     if action == "merge":
         if "link" not in row or row.get("pending"):
-            raise SessionError("Select a started fork, branch or subtree to merge.")
+            raise SessionError("Select a started child session to merge.")
         link = row["link"]
         plan = merge_plan(link)
         print(f'Merge {link["name"]} into {describe(link["parent"])}')
@@ -1144,11 +1168,12 @@ def session_action(action, row):
         raise SessionError("Select a started session with a known launch directory.")
     prefix = ""
     directory = None
-    if action in ("branch", "subtree"):
+    if action in WORKTREE_KINDS:
         directory = branch_directory(row)
         if directory is None:
             return
-    name = input(f"New {action} name (blank cancels): ").strip()
+    label = "independent session" if action == "independent" else action
+    name = input(f"New {label} name (blank cancels): ").strip()
     if not name:
         return
     if action == "subtree":
@@ -1158,10 +1183,16 @@ def session_action(action, row):
             return
     link = new_link(row, action, name, prefix, directory)
     destination = AGENTS[owner(link["child"])]
-    print(f'Fork {describe(row)} into {destination} in {link["child"]["cwd"]}')
-    if cross_agent(link):
-        print("You will review the handover before sharing it across agents.")
-    if action != "fork":
+    if action == "independent":
+        print(f'Start an independent {destination} session in {link["child"]["cwd"]}.')
+        print("Files are shared. No conversation history or handover will be sent.")
+        if owner(link["child"]) == "codex":
+            print("Codex uses one setup turn to create the session.")
+    else:
+        print(f'Fork {describe(row)} into {destination} in {link["child"]["cwd"]}')
+        if cross_agent(link):
+            print("You will review the handover before sharing it across agents.")
+    if action in WORKTREE_KINDS:
         if link.get("detached_source"):
             operation = "Create" if link.get("create_base") else "Reuse"
             print(f'Leave detached checkout {link["detached_source"]} at {link["source_head"][:12]}.')
@@ -1174,14 +1205,16 @@ def session_action(action, row):
     if input(f"Start {destination} workflow? [y/N] ").strip().lower() != "y":
         return
     handover = None
-    if cross_agent(link):
+    if action == "independent":
+        require_destination(link["child"])
+    elif cross_agent(link):
         handover = fork_handover(link)
         if not handover:
             return
-    if action != "fork":
+    if action in WORKTREE_KINDS:
         setup_worktree(link)
     save_link(link)
-    launch_fork(link, handover)
+    launch_child(link, handover)
 
 
 @contextmanager
@@ -1335,7 +1368,7 @@ def preview_fields(row):
         fields.append((" + ".join(labels), _short_cwd(path)))
     # An ancestor worktree may itself have visited a nested repository.
     # Its merge source remains the recorded worktree, even when b defaults elsewhere.
-    if link and link["kind"] != "fork" and repo and Path(link["worktree"]) != repo:
+    if link and link["kind"] in WORKTREE_KINDS and repo and Path(link["worktree"]) != repo:
         fields.append(("Repo state", state))
         branch, state = preview_git(link["worktree"])
     fields.append(("Git branch" if branch else "Git state", state))
@@ -1344,7 +1377,7 @@ def preview_fields(row):
         main = link["main"]
         lineage = "(main)" if session_key(main) == session_key(parent) else f"· main {short_id(main)}"
         fields.append(("Parent agent", f"{AGENTS[owner(parent)]} {short_id(parent)} {lineage}"))
-        if link["kind"] == "fork":
+        if link["kind"] in SHARED_KINDS:
             fields.append(("Merge into", "Parent conversation only · shared files"))
         else:
             if link["branch"] != branch:
@@ -1500,12 +1533,15 @@ def run_interactive(local_rows, load_ancestors=None):
                 stdscr.addstr(detail_top + i, 0, fit_text(" " + ln, W - 1), attr)
 
             destination = child_agent or owner(m)
-            actions = f" a child [{AGENTS[destination]}]  f fork  b branch  s subtree  m merge"
+            actions = f" a child [{AGENTS[destination]}]  n independent  f fork  b branch  s subtree  m merge"
             if not m.get("pending"):
-                actions += "  p print command"
+                actions += "  p print command" if W >= 91 else "  p print"
             if pages > 1:
                 actions = f" Tab details {page + 1}/{pages} ·" + actions
-            stdscr.addstr(H - 1, 0, f"{actions}    {sel + 1}/{len(metas)}"[: W - 1])
+            count = f"{sel + 1}/{len(metas)}"
+            if len(actions) + len(count) + 2 >= W:
+                actions = actions.replace("  ", " ")
+            stdscr.addstr(H - 1, 0, f"{actions}  {count}"[: W - 1])
             stdscr.refresh()
 
             k = stdscr.getch()
@@ -1543,8 +1579,8 @@ def run_interactive(local_rows, load_ancestors=None):
                 return "resume", metas[sel]
             elif k == ord("p") and not m.get("pending"):
                 return "print", m
-            elif k in (ord("f"), ord("b"), ord("s"), ord("m")):
-                action = dict(f="fork", b="branch", s="subtree", m="merge")[chr(k)]
+            elif k in (ord("n"), ord("f"), ord("b"), ord("s"), ord("m")):
+                action = dict(n="independent", f="fork", b="branch", s="subtree", m="merge")[chr(k)]
                 return action, dict(m, child_agent=destination)
             if sel != positions[session_key(m)]:
                 child_agent = None

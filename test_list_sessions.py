@@ -89,7 +89,7 @@ class SessionTests(SessionFixture):
     def test_enter_retries_pending_fork(self):
         link = sessions.new_link(self.parent, "fork", "pending")
         sessions.save_link(link)
-        with patch.object(sessions, "launch_fork") as launch:
+        with patch.object(sessions, "launch_child") as launch:
             sessions.session_action("resume", self.rows()[1])
         launch.assert_called_once_with(link)
 

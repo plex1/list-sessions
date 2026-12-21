@@ -38,6 +38,87 @@ def write_codex(cwd, sid=None, *, source="cli", message="Review compiler"):
 
 
 class AgentTests(base.SessionFixture):
+    def test_independent_key_defaults_and_switches_agent(self):
+        import curses
+        rows = self.rows()
+        screen = Mock()
+        screen.getmaxyx.return_value = (24, 80)
+        screen.getch.side_effect = map(ord, "ntan")
+        with patch("sys.stdin.isatty", return_value=True), patch("sys.stdout.isatty", return_value=True), \
+                patch.object(curses, "wrapper", lambda draw: draw(screen)), patch.object(curses, "curs_set"):
+            for expected in ("claude", "codex"):
+                action, row = sessions.run_interactive(rows)
+                self.assertEqual(action, "independent")
+                self.assertEqual(row["child_agent"], expected)
+        self.assertTrue(any("n independent" in call.args[2] for call in screen.addstr.call_args_list))
+
+    def test_independent_claude_and_pending_retry_have_no_parent_context(self):
+        codex = write_codex(self.repo)
+        for parent in (self.parent, codex):
+            with self.subTest(source=sessions.owner(parent)), \
+                    patch.object(sessions, "require_destination"), patch.object(sessions, "git") as git, \
+                    patch.object(sessions, "agent_summary") as summary, patch.object(sessions, "claude") as agent, \
+                    patch("builtins.input", side_effect=["docs", "y"]):
+                sessions.session_action("independent", dict(parent, child_agent="claude"))
+                row = next(r for r in self.rows() if r.get("pending"))
+                self.assertEqual(row["link"]["parent"]["id"], parent["id"])
+                self.assertEqual(row["link"]["kind"], "independent")
+                args = (str(self.repo), "--session-id", row["id"], "--name", "docs")
+                agent.assert_called_once_with(*args)
+                agent.reset_mock()
+                sessions.session_action("resume", row)
+                agent.assert_called_once_with(*args)
+                self.write_session(row)
+                self.assertEqual(sessions.merge_plan(row["link"]), sessions.MergePlan())
+                git.assert_not_called()
+                summary.assert_not_called()
+
+    def test_independent_codex_uses_new_thread_even_for_same_agent(self):
+        for parent in (self.parent, write_codex(self.repo)):
+            child = write_codex(self.repo, message="independent task")
+            with self.subTest(source=sessions.owner(parent)), patch.object(sessions, "require_destination"), \
+                    patch.object(sessions, "agent_summary") as summary, patch.object(sessions, "open_agent") as opened, \
+                    patch.object(sessions, "codex_turn", return_value=(child["id"], "Ready")) as turn, \
+                    patch("builtins.input", side_effect=["tests", "y"]):
+                sessions.session_action("independent", dict(parent, child_agent="codex"))
+                summary.assert_not_called()
+                self.assertEqual(turn.call_count, 1)
+                self.assertIsNone(turn.call_args.kwargs.get("fork"))
+                self.assertNotIn(parent["id"], turn.call_args.args[1])
+                self.assertNotIn("Review compiler", turn.call_args.args[1])
+                opened.assert_called_once_with(child)
+                row = next(r for r in self.rows() if r["id"] == child["id"])
+                self.assertEqual(row["depth"], 1)
+                self.assertEqual(row["link"]["main"]["id"], parent["id"])
+                self.assertIn("tests [independent]", sessions.tree_row(row, 80))
+                self.assertIn("conversation only", dict(sessions.preview_fields(row))["Merge into"])
+
+    def test_independent_merge_uses_immediate_parent_and_no_git(self):
+        first = sessions.new_link(self.parent, "fork", "translator")
+        self.write_session(first["child"])
+        sessions.save_link(first)
+        parent = self.rows()[1]
+        link = sessions.new_link(dict(parent, child_agent="codex"), "independent", "tests")
+        write_codex(self.repo, sid=link["child"]["id"])
+        sessions.save_link(link)
+        row = self.rows()[2]
+        self.assertEqual(row["link"]["main"]["id"], self.parent["id"])
+        with patch.object(sessions, "require_destination"), patch.object(sessions, "git") as git, \
+                patch.object(sessions, "agent_summary", return_value="findings") as summary, \
+                patch.object(sessions, "open_agent") as opened, patch("builtins.input", side_effect=["y", "y"]):
+            sessions.session_action("merge", row)
+        git.assert_not_called()
+        self.assertEqual(summary.call_args.args[0]["id"], row["id"])
+        self.assertNotIn(parent["id"], summary.call_args.args[1])
+        self.assertEqual(opened.call_args.args[0]["id"], parent["id"])
+        self.assertIn("Conversation only", opened.call_args.args[1])
+
+    def test_independent_cancel_creates_nothing(self):
+        with patch("builtins.input", side_effect=["docs", ""]), patch.object(sessions, "launch_child") as launch:
+            sessions.session_action("independent", self.parent)
+        launch.assert_not_called()
+        self.assertFalse(sessions.load_links())
+
     def test_matching_ids_keep_distinct_owners(self):
         write_codex(self.repo, sid=self.parent["id"])
         rows = self.rows()

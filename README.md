@@ -1,14 +1,16 @@
 # list-sessions
 
 Browse, fork and merge **Claude Code and Codex** sessions in one terminal
-picker. Press `t` to see how your sessions relate. Press `a` to switch agents
-for a new fork, Git worktree or subtree. See [Development workflows](#development-workflows)
+picker. Press `t` to see how your sessions relate and `a` to switch agents.
+Use `n` to start an **independent** conversation in the same directory.
+See [Development workflows](#development-workflows)
 for a mixed-agent example and other ways to organize your work.
 
 ```text
 ● [Claude] [main] Spire HDL development              c209a7c7
 ├──● [Codex] to-mlir [branch]                        019ac156
 │  ├──● [Claude] architecture-review [fork]          6042cfc1
+│  ├──● [Codex] independent-tests [independent]      019b1311
 │  └──● [Codex] sequential-support [branch]          019b1312
 └──● [Claude] evaluator [subtree src/evaluator]       85f42c1a
 ```
@@ -67,7 +69,7 @@ prompts. Use `list-sessions -ai` (or `-ia`) to browse every project.
 - `Tab` cycles through preview details when the terminal is too short to show them all.
 - `u` toggles sessions from parent directories that visited the current Git
   checkout. This starts **off** each time you run `list-sessions -i`.
-- `a` switches the **child agent** shown in the footer for the next `f`, `b`
+- `a` switches the **child agent** shown in the footer for the next `n`, `f`, `b`
   or `s`. Moving to another row restores the default, the highlighted agent.
   The command-line flag `-a` means all projects.
 
@@ -158,8 +160,8 @@ Merge folder   …/rtlscout.spire-hdl.sessions/.base-78b84bd0-ed4e4de495df
 ```
 
 The preview shows the checked-out branch and flags a different recorded
-branch as **Expected**. Subtrees also show the destination prefix. A plain
-fork returns its findings to the parent conversation without a Git merge.
+branch as **Expected**. Subtrees also show the destination prefix. Forks and
+independent sessions return findings to the parent without a Git merge.
 The picker rechecks the Git state when you request a merge.
 
 ### Branch and merge sessions
@@ -171,6 +173,7 @@ in different directories.
 
 | Key | What happens after confirmation |
 | --- | --- |
+| `n` | Start an independent session in the same directory. Share files and start with no inherited conversation or handover. |
 | `f` | Fork the conversation in the same directory. Both sessions share files. |
 | `b` | Fork into a new Git branch and worktree containing the full repository. |
 | `s` | Split a tracked directory into its own Git branch and worktree, then fork there. |
@@ -183,13 +186,18 @@ and, for `s`, `git subtree`. Work only in repositories you trust.
 
 #### Switching agents and cancelling
 
-By default, the child uses its parent's native fork feature and inherits the
-conversation. When you switch agents with `a`, the source agent writes a
+For `f`, `b` and `s`, a child using the same agent inherits the conversation
+through a native fork. When you switch agents with `a`, the source agent writes a
 handover. Review it for sensitive details before sharing it. The destination
 starts a new conversation with that summary, the main and immediate parent
 session references, and the working directory and Git context. The picker
 doesn't copy the full transcript across agents. Both agents can still read
 files according to their own permissions.
+
+With `n`, the picker skips the handover on creation even if you switch agents.
+It stores the parent link locally. Claude opens directly, while Codex uses
+one short setup turn to obtain a new thread ID. This turn can count toward usage.
+The agent's usual permissions, project instructions and memory settings apply.
 
 The first confirmation starts the workflow. Declining it starts no agent.
 At the cross-agent handover preview, press `Enter` or type `n` to cancel.
@@ -286,8 +294,8 @@ determines the receiving agent, regardless of the `a` setting.
    fresh conversation with the parent's agent for a cross-agent merge.
 3. **Integration and validation.** For Git changes, the parent agent reviews
    the diff, runs `git merge --no-ff` or `git subtree merge` if safe, handles
-   conflicts and runs relevant tests. Plain forks and commits already in
-   the target history skip the Git merge.
+   conflicts and runs relevant tests. Plain forks, independent sessions and
+   commits already in the target history skip the Git merge.
 4. **Parent summary.** The parent records decisions, lessons learned, verified
    results, remaining risks and next steps in its reply. The conversations
    stay separate. The picker removes the temporary handover and excerpt
@@ -304,7 +312,7 @@ Session links are local JSON files under `$CLAUDE_CONFIG_DIR/list-sessions/`
 (default `~/.claude/list-sessions/`). The picker uses this directory even on
 Codex-only systems. Links contain agent names, IDs, paths and Git metadata.
 Older links without agent names belong to Claude.
-Only forks created through this picker have a recorded merge destination.
+Only children created through this picker have a recorded merge destination.
 
 ## Development workflows
 
@@ -319,6 +327,22 @@ back, select the **child** and press `m`. Each merge goes up one level.
 | [Compare alternative solutions](#competing-experiments) | `b` | Separate checkouts starting at the same commit |
 | [Work on one component](#component-development) | `s`, then `b` | A tracked directory becomes the root of its own checkout |
 | [Investigate a question](#side-investigations) | `f` | A separate conversation sharing the parent's files |
+| [Start with fresh context](#independent-sessions) | `n` | Same files, no inherited conversation |
+
+### Independent sessions
+
+1. Highlight the session whose files you want to work on, for example
+   `to-mlir`. Optionally press `a` to switch between Claude and Codex.
+2. Press `n`, name the session `translator-tests` and confirm. Give the new
+   agent a self-contained task, such as “Write tests for the MLIR translator
+   using the public specification and report any discrepancies.”
+3. Reopen the tree with `t`. Select `translator-tests [independent]` and
+   press `Enter` to continue or `m` to send its findings back to `to-mlir`.
+   Cross-agent merges still ask you to review the handover before sharing.
+
+**Edits are visible immediately** in the shared directory, even if you never
+press `m`. For a review without edits, ask the agent to leave files unchanged.
+Use `b` when you need a separate checkout.
 
 ### Cross-agent MLIR workflow
 
