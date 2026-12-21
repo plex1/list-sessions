@@ -1,8 +1,8 @@
 # list-sessions
 
-A tiny, zero-dependency CLI to **list, recap, and interactively browse your
-[Claude Code](https://claude.com/claude-code) sessions** — straight from the
-transcript files Claude Code writes under `~/.claude/projects/`.
+Browse, fork and merge your [Claude Code](https://claude.com/claude-code)
+sessions from the terminal. The single-file Python CLI reads transcripts
+from `~/.claude/projects/` and lets Claude manage Git branches and subtrees.
 
 It shows the same AI-generated titles as the `claude --resume` picker, plus the
 launch directory, an "active span / idle time" recap, and your last few prompts
@@ -28,7 +28,7 @@ per session — so you can actually find *that one session* you were working in.
 It's a single file. Clone and run it, or drop it on your `PATH`:
 
 ```bash
-git clone https://github.com/<you>/list-sessions.git
+git clone https://github.com/plex1/list-sessions.git
 cd list-sessions
 ./list-sessions                       # run in place
 
@@ -44,11 +44,11 @@ list-sessions -a | --all     # every project under ~/.claude/projects
 list-sessions <project>      # a project folder name, or a path whose project is resolved
 list-sessions -f | --full    # full session ids (copy/paste into `claude --resume`)
 list-sessions -r | --recap   # add a recap line: active span, idle time, last prompt
-list-sessions -i | --interactive   # TUI: arrow through sessions, preview recent prompts
+list-sessions -i | --interactive   # browse, fork, branch, split subtrees and merge
 list-sessions -h | --help
 ```
 
-Sessions are sorted most-recent-activity first. Resume one with:
+The table lists recent activity first. Resume one with:
 
 ```bash
 claude --resume <session-id>
@@ -69,6 +69,69 @@ eval "$(list-sessions -i)"     # browse, hit Enter, drop into that session
 
 Combine with `--all` to browse every project at once (rows are tagged with the
 launch dir, and the printed command `cd`s into the right directory first).
+
+### Branch and merge sessions
+
+Run `list-sessions -i` and highlight a conversation. The first session you
+branch from becomes the **main session** for that family. It can live on any
+Git branch. The picker groups its descendants under it, even when they run
+in different directories.
+
+| Key | What happens after confirmation |
+| --- | --- |
+| `f` | Fork the conversation in the same directory. Both sessions share files. |
+| `b` | Fork into a new Git branch and worktree containing the full repository. |
+| `s` | Split a tracked directory into its own Git branch and worktree, then fork there. |
+| `m` | Merge the selected child into its immediate parent, including its Git changes when applicable. |
+
+These keys start Claude Code directly. Enter keeps its original behavior of
+printing a resume command. Use a recent, authenticated Claude Code CLI with
+`--fork-session` and `--session-id`. Git actions also need a POSIX shell, Git
+with worktree support and, for `s`, `git subtree`. Agent calls use your Claude
+account. Work only in repositories you trust.
+
+#### Example
+
+1. In a clean repository, select your current session and press `s`. Enter
+   `parser` as the name and `src/parser` as the repository-relative directory.
+   Review the commands and confirm with `y`.
+2. Claude opens a fork on `sessions/parser`. The worktree root contains the
+   contents of `src/parser`. Ask Claude to make, test and commit the change.
+3. To try a variation, run the picker again, highlight `parser` and press `b`.
+   Name it `fast-path`. Its context includes the parser conversation and the
+   original main session ID and transcript path.
+4. Select `fast-path` and press `m` to merge into `parser`. Then select
+   `parser` and press `m` to integrate the result under `src/parser` in the
+   original checkout. Review conflicts with Claude before accepting a resolution.
+
+#### What the agents do
+
+- **Setup** uses the current checked-out commit. A one-shot Claude agent gets
+  a temporary shell command for the displayed Git operations. It creates
+  `sessions/<name>` in a sibling directory at `<repo>.sessions/<name>`.
+  Subtrees use `git subtree split --rejoin`, which can add a history-only
+  commit to the parent branch. The picker checks the resulting branch, file
+  tree and ancestry before starting the interactive fork.
+- **Merge** resumes the parent conversation and asks Claude to read a private
+  temporary excerpt of the child's last 12 text turns and consult the full
+  transcript as needed. If the parent transcript has expired, Claude forks the
+  child into the parent's directory. Claude reconciles decisions and outstanding
+  work in its reply. The original transcripts stay separate.
+- For Git changes, Claude reviews the selected commit, runs `git merge --no-ff`
+  or `git subtree merge`, handles conflicts and runs relevant tests. The picker
+  checks the target history when Claude exits and shows the last verified
+  merged commit in the preview. A plain fork or an already integrated commit
+  gets a conversation-only merge.
+
+Git actions require clean, named branches. Commit changes in the child
+before merging. The picker checks both checkouts and stops if either tip
+changes during confirmation. It leaves branches and worktrees in place.
+If interrupted, check the displayed locations for partial Git operations.
+After a successful setup, a pending row lets you retry the fork with Enter.
+
+Session links are local JSON files under `$CLAUDE_CONFIG_DIR/list-sessions/`
+(default `~/.claude/list-sessions/`). They contain IDs, paths and Git metadata.
+Only forks created through this picker have a recorded merge destination.
 
 ## How it works
 
@@ -93,6 +156,11 @@ otherwise it uses `~/.claude`.
 > **Note:** the transcript layout is an internal Claude Code detail, not a public
 > API — it can change between Claude Code versions. Tested against Claude Code
 > 2.1.x.
+
+## Tests
+
+Run `python3 -m unittest -v`. The tests use temporary repositories, real
+Git commands and a stand-in for Claude. They require no model credentials.
 
 ## License
 

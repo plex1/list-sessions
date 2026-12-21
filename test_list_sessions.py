@@ -1,0 +1,207 @@
+"""Exercise the picker against temporary Claude projects and real local Git history."""
+import importlib.machinery
+import importlib.util
+import json
+import os
+import shlex
+import shutil
+import subprocess
+import tempfile
+import unittest
+import uuid
+from pathlib import Path
+from unittest.mock import patch
+
+loader = importlib.machinery.SourceFileLoader("sessions", str(Path(__file__).with_name("list-sessions")))
+spec = importlib.util.spec_from_loader(loader.name, loader)
+sessions = importlib.util.module_from_spec(spec)
+loader.exec_module(sessions)
+
+
+class SessionFixture(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name).resolve()
+        projects = patch.object(sessions, "ROOT", root / "config/projects")
+        projects.start()
+        self.addCleanup(projects.stop)
+        self.repo = root / "repo with spaces"
+        self.repo.mkdir()
+        self.parent = dict(id=str(uuid.uuid4()), cwd=str(self.repo),
+                           project=sessions.encode(self.repo))
+        self.write_session(self.parent)
+
+    def write_session(self, ref):
+        path = sessions.transcript(ref)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("w") as fh:
+            for role, content in [("user", "review changes"), ("assistant", [
+                    {"type": "text", "text": "tests passed"}, {"type": "tool_use", "text": "private"}])]:
+                print(json.dumps(dict(type=role, cwd=ref["cwd"], message=dict(content=content))), file=fh)
+
+    def rows(self, ref=None):
+        return sessions.interactive_rows([sessions.transcript(ref or self.parent).parent])
+
+
+class SessionTests(SessionFixture):
+    def test_conversation_fork_and_merge(self):
+        with patch.object(sessions, "claude") as agent, patch(
+                "builtins.input", side_effect=["review", "y"]):
+            sessions.session_action("fork", self.rows()[0])
+        main, child = self.rows()
+        self.assertTrue(main["main"])
+        self.assertTrue(child["pending"])
+        args = agent.call_args.args
+        self.assertIn("--fork-session", args)
+        self.assertIn(child["id"], args)
+        self.assertIn(main["id"], args[args.index("--append-system-prompt") + 1])
+        self.write_session(child)
+        def inspect_merge(cwd, *args):
+            excerpt = Path(args[args.index("--add-dir") + 1]) / "recent.json"
+            self.assertIn("tests passed", excerpt.read_text())
+            self.assertNotIn("private", excerpt.read_text())
+            self.assertIn(str(excerpt), args[-1])
+
+        with patch.object(sessions, "claude", side_effect=inspect_merge) as agent, patch(
+                "builtins.input", return_value="y"):
+            sessions.session_action("merge", self.rows()[1])
+        cwd, *args = agent.call_args.args
+        self.assertEqual(args[:2], ["--resume", main["id"]])
+        self.assertIn(child["id"], args[-1])
+        self.assertNotIn("tests passed", args[-1])
+        self.assertFalse(Path(args[args.index("--add-dir") + 1]).exists())
+        self.assertIn("Conversation only", args[-1])
+
+    def test_cancel(self):
+        with patch.object(sessions, "claude") as agent, patch(
+                "builtins.input", side_effect=["alternative", "n"]):
+            sessions.session_action("fork", self.parent)
+        agent.assert_not_called()
+        self.assertFalse(sessions.state_dir().exists())
+
+    def test_missing_main_forks_child(self):
+        link = sessions.new_link(self.parent, "fork", "test")
+        sessions.save_link(link)
+        self.write_session(link["child"])
+        sessions.transcript(self.parent).unlink()
+        with patch.object(sessions, "claude") as agent:
+            sessions.merge_session(self.rows()[0], sessions.MergePlan())
+        self.assertIn("--fork-session", agent.call_args.args)
+        self.assertEqual(agent.call_args.args[2], link["child"]["id"])
+
+    def test_launch_dir_and_path_selection(self):
+        self.assertEqual(sessions.resolve_pdir(str(self.repo)), sessions.transcript(self.parent).parent)
+        self.assertEqual(sessions.launch_dir([str(self.repo), "/elsewhere"], self.parent["project"]),
+                         str(self.repo))
+
+    def test_reject_invalid_name(self):
+        for name in ("", "..", "-f", "a/b", "foo;echo", "a b"):
+            with self.assertRaises(sessions.SessionError):
+                sessions.new_link(self.parent, "fork", name)
+
+
+@unittest.skipUnless(shutil.which("git"), "Git required")
+class GitTests(SessionFixture):
+    def setUp(self):
+        super().setUp()
+        repo = self.repo
+        sessions.git(repo, "init", "-q")
+        sessions.git(repo, "symbolic-ref", "HEAD", "refs/heads/main")
+        for key, value in [("user.email", "tests@example.com"), ("user.name", "Tests"),
+                           ("commit.gpgsign", "false"), ("core.hooksPath", os.devnull)]:
+            sessions.git(repo, "config", key, value)
+        (repo / "src/lib").mkdir(parents=True)
+        (repo / "src/lib/code").write_text("initial\n")
+        (repo / "readme").write_text("unchanged\n")
+        sessions.git(repo, "add", ".")
+        sessions.git(repo, "commit", "-qm", "initial")
+
+    def agent(self, cwd, *args, batch=False):
+        # Stand in for Claude. Run only the precise command the agent received.
+        if batch:
+            helper = args[args.index("--allowedTools") + 1][5:-1]
+            self.assertIn(helper, args[-1])
+            self.assertIn("dontAsk", args)
+            subprocess.run([helper], cwd=cwd, check=True, capture_output=True)
+        else:
+            command = next(line for line in args[-1].splitlines() if line.startswith("git -C "))
+            subprocess.run(shlex.split(command), cwd=cwd, check=True, capture_output=True,
+                           env=dict(os.environ, GIT_MERGE_AUTOEDIT="no"))
+
+    def create(self, row, kind, name, prefix=""):
+        link = sessions.new_link(row, kind, name, prefix)
+        with patch.object(sessions, "claude", self.agent):
+            sessions.setup_worktree(link)
+        sessions.save_link(link)
+        self.write_session(link["child"])
+        return link
+
+    def test_nested_branch_from_subtree(self):
+        outer = self.create(self.parent, "subtree", "library", "src/lib")
+        source = Path(outer["worktree"])
+        self.assertTrue((source / "code").is_file())
+        self.assertFalse((source / "readme").exists())
+        inner = self.create(self.rows()[1], "branch", "refactor")
+        main, subtree, branch = self.rows(inner["child"])
+        self.assertEqual([r["depth"] for r in (main, subtree, branch)], [0, 1, 2])
+        self.assertEqual(inner["main"]["id"], main["id"])
+        with patch.object(sessions, "claude") as agent:
+            sessions.launch_fork(inner)
+        args = agent.call_args.args
+        self.assertIn(subtree["id"], args)
+        self.assertIn(main["id"], args[args.index("--append-system-prompt") + 1])
+        worktree = Path(inner["worktree"])
+        (worktree / "code").write_text("updated\n")
+        sessions.git(worktree, "commit", "-qam", "change")
+        with patch.object(sessions, "claude", self.agent):
+            sessions.merge_session(branch, sessions.merge_plan(inner))
+            self.assertEqual((source / "code").read_text(), "updated\n")
+            self.assertEqual((self.repo / "src/lib/code").read_text(), "initial\n")
+            sessions.merge_session(subtree, sessions.merge_plan(outer))
+        self.assertEqual((self.repo / "src/lib/code").read_text(), "updated\n")
+        self.assertEqual((self.repo / "readme").read_text(), "unchanged\n")
+        self.assertFalse((self.repo / "code").exists())
+        self.assertIsNone(sessions.merge_plan(outer).command)
+
+    def test_dirty_changed_or_conflicting_checkout(self):
+        with self.assertRaises(sessions.SessionError):
+            sessions.new_link(self.parent, "subtree", "escape", "../src")
+        link = self.create(self.parent, "branch", "test")
+        with self.assertRaises(sessions.SessionError):
+            sessions.new_link(self.parent, "branch", "test")
+        path = Path(link["worktree"]) / "readme"
+        path.write_text("different\n")
+        with self.assertRaises(sessions.SessionError):
+            sessions.merge_plan(link)
+        sessions.git(path.parent, "commit", "-qam", "change")
+        plan = sessions.merge_plan(link)
+        with patch.object(sessions, "claude"):
+            with self.assertRaises(sessions.SessionError):
+                sessions.merge_session(self.rows()[1], plan)
+        sessions.git(self.repo, "checkout", "-qb", "other")
+        with self.assertRaises(sessions.SessionError):
+            sessions.merge_plan(link)
+        (self.repo / "untracked").touch()
+        with self.assertRaises(sessions.SessionError):
+            sessions.new_link(self.parent, "branch", "dirty")
+
+    def test_plan_invalidated_by_new_target_commit(self):
+        link = self.create(self.parent, "branch", "race")
+        sessions.git(link["worktree"], "commit", "-qm", "source", "--allow-empty")
+        plan = sessions.merge_plan(link)
+        sessions.git(self.repo, "commit", "-qm", "parent", "--allow-empty")
+        with patch.object(sessions, "claude") as agent, self.assertRaisesRegex(
+                sessions.SessionError, "plan changed"):
+            sessions.merge_session(self.rows()[1], plan)
+        agent.assert_not_called()
+
+    def test_agent_did_not_create_worktree(self):
+        link = sessions.new_link(self.parent, "branch", "test")
+        with patch.object(sessions, "claude"), self.assertRaises((OSError, sessions.SessionError)):
+            sessions.setup_worktree(link)
+        self.assertFalse(sessions.state_dir().exists())
+
+
+if __name__ == "__main__":
+    unittest.main()
