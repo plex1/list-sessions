@@ -45,6 +45,46 @@ class SessionFixture(unittest.TestCase):
 
 
 class SessionTests(SessionFixture):
+    def test_tree_connectors_and_narrow_display(self):
+        def fork(parent, name, timestamp):
+            link = sessions.new_link(parent, "fork", name)
+            sessions.save_link(link)
+            child = dict(link["child"], link=link)
+            self.write_session(child)
+            with sessions.transcript(child).open("a") as fh:
+                print(json.dumps({"timestamp": timestamp}), file=fh)
+            return child
+
+        first = fork(self.parent, "first", "2026-08-02T10:00:00Z")
+        fork(first, "nested", "2026-08-03T10:00:00Z")
+        fork(self.parent, "second", "2026-08-01T10:00:00Z")
+        rows = self.rows()
+        labels = [sessions.tree_row(row, 60)[:-10].strip() for row in rows]
+        self.assertEqual(labels, ["● [main] review changes", "├──● first [fork]",
+                                  "│  └──● nested [fork]", "└──● second [fork]"])
+        deep = dict(rows[2], connector="│  " * 20 + "└──")
+        narrow = sessions.tree_row(deep, 38)
+        self.assertEqual(len(narrow), 38)
+        self.assertIn("└──● nested", narrow)
+        self.assertTrue(narrow.endswith(deep["id"][:8]))
+
+    def test_tree_toggle_and_navigation(self):
+        import curses
+        from unittest.mock import Mock
+
+        child = sessions.new_link(self.parent, "fork", "child")
+        sessions.save_link(child)
+        rows = self.rows()
+        screen = Mock()
+        screen.getmaxyx.return_value = (24, 80)
+        screen.getch.side_effect = [ord("t"), curses.KEY_RIGHT, ord("t"), 10,
+                                    ord("j"), ord("t"), curses.KEY_LEFT, 10]
+        with patch("sys.stdin.isatty", return_value=True), patch("sys.stdout.isatty", return_value=True), \
+                patch.object(curses, "wrapper", lambda draw: draw(screen)), patch.object(curses, "curs_set"):
+            self.assertEqual(sessions.run_interactive(rows), ("resume", rows[1]))
+            self.assertEqual(sessions.run_interactive(rows), ("resume", rows[0]))
+        self.assertTrue(any("└──● child" in call.args[2] for call in screen.addstr.call_args_list))
+
     def test_conversation_fork_and_merge(self):
         with patch.object(sessions, "claude") as agent, patch(
                 "builtins.input", side_effect=["review", "y"]):
@@ -140,6 +180,7 @@ class GitTests(SessionFixture):
     def test_nested_branch_from_subtree(self):
         outer = self.create(self.parent, "subtree", "library", "src/lib")
         source = Path(outer["worktree"])
+        self.assertIn("└──● library [subtree src/lib]", sessions.tree_row(self.rows()[1], 60))
         self.assertTrue((source / "code").is_file())
         self.assertFalse((source / "readme").exists())
         inner = self.create(self.rows()[1], "branch", "refactor")
@@ -163,6 +204,7 @@ class GitTests(SessionFixture):
         self.assertEqual((self.repo / "readme").read_text(), "unchanged\n")
         self.assertFalse((self.repo / "code").exists())
         self.assertIsNone(sessions.merge_plan(outer).command)
+        self.assertIn("merged " + sessions.git(source, "rev-parse", "HEAD")[:8], sessions.tree_row(self.rows()[1], 70))
 
     def test_dirty_changed_or_conflicting_checkout(self):
         with self.assertRaises(sessions.SessionError):

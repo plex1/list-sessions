@@ -22,6 +22,7 @@ that names the project folder. (Transcripts also record the shell's cwd as it
 moves around during a session; that is not the dir you resume from.)
 
 Interactive mode: ↑/↓ (or j/k) to move, PgUp/PgDn, g/G for top/bottom, q to quit.
+t toggles the branch tree. In the tree, ← jumps to the parent and → to the first child.
 f forks a conversation in place, b branches into a Git worktree, s splits a
 tracked subtree into a worktree, and m merges into the immediate parent.
 These actions start Claude Code agents. Branches can have branches of their own.
@@ -322,16 +323,20 @@ def interactive_rows(projects, show_all=False):
     result = []
     seen = set()
 
-    def visit(row, depth):
+    def visit(row, depth, guides="", last=True):
         if row["id"] in seen:
             return
         seen.add(row["id"])
         row["depth"] = depth
+        row["connector"] = guides + ("└──" if last else "├──") if depth else ""
         if row["id"] in families:
             row["main"] = True
         result.append(row)
-        for child in sorted(children.get(row["id"], []), key=recent, reverse=True):
-            visit(child, depth + 1)
+        if depth:
+            guides += "   " if last else "│  "
+        descendants = sorted(children.get(row["id"], []), key=recent, reverse=True)
+        for index, child in enumerate(descendants):
+            visit(child, depth + 1, guides, index == len(descendants) - 1)
 
     for row in sorted(rows.values(), key=recent, reverse=True):
         if row.get("link", {}).get("parent", {}).get("id") not in rows:
@@ -625,6 +630,53 @@ def interactive_terminal():
         os.close(saved)
 
 
+def list_row(m, W):
+    link = m.get("link")
+    label = "[main] " if m.get("main") else ""
+    if link:
+        indent = "  " * min(5, m["depth"])
+        label = f'{indent}↳ {link["name"]} [{link["kind"]}] '
+    prefix = f"{(m['last'] or '')[:16]:16}  {m['_idle']:>6} idle  {m['id'][:8]}  "
+    cwd = _short_cwd(m.get("cwd"))
+    budget = max(10, (W - 2) - len(prefix))
+    cwd_w = min(len(cwd), max(12, budget // 2))
+    title_w = max(6, budget - cwd_w - 2)
+    if W < 84:
+        prefix = m["id"][:8] + "  "
+        title_w = max(16, W - len(prefix) - cwd_w - 5)
+    title = (label + m["title"])[:title_w].ljust(title_w)
+    return prefix + title + "  " + cwd[-cwd_w:]  # path tail = the distinguishing part
+
+
+def tree_row(row, width):
+    """Draw ancestry on the left and keep the session ID visible on the right."""
+    link = row.get("link")
+    if link:
+        kind = link["kind"]
+        if kind == "subtree":
+            kind += " " + link["prefix"]
+        label = f'{link["name"]} [{kind}]'
+        if row.get("pending"):
+            label += " · pending"
+        elif link.get("last_merge"):
+            label += " · merged " + link["last_merge"][:8]
+        if not row["depth"]:
+            label += " · parent missing"
+    else:
+        label = ("[main] " if row.get("main") else "") + row["title"]
+    marker = "● " if link or row.get("main") else "○ "
+    connector = row["connector"]
+    space = width - 10
+    # Leave room for the branch name even in a deeply nested family.
+    guide_width = max(3, (space - 16) // 3 * 3)
+    if len(connector) > guide_width:
+        connector = "…" + connector[-guide_width:]
+    line = connector + marker + label
+    if len(line) > space:
+        line = line[:space - 1] + "…"
+    return f'{line:<{space}}  {row["id"][:8]}'
+
+
 def run_interactive(metas):
     """Curses browser: arrow through sessions; preview recent prompts below.
 
@@ -648,6 +700,8 @@ def run_interactive(metas):
             sel_attr = curses.A_REVERSE
             bar_attr = curses.A_REVERSE
 
+        positions = {row["id"]: index for index, row in enumerate(metas)}
+        tree = False
         sel, top = 0, 0
         while True:
             stdscr.erase()
@@ -659,11 +713,9 @@ def run_interactive(metas):
                     return None
                 continue
 
-            stdscr.addstr(
-                0, 0,
-                " ↑↓ move · Enter resume · q quit · PgUp/PgDn · g/G top/end ".ljust(W - 1)[: W - 1],
-                bar_attr,
-            )
+            header = (" Tree · t list · ↑↓ move · q quit · ← parent · → child · Enter resume "
+                      if tree else " t tree · ↑↓ move · q quit · Enter resume · PgUp/PgDn · g/G top/end ")
+            stdscr.addstr(0, 0, header.ljust(W - 1)[: W - 1], bar_attr)
             list_h = min(len(metas), max(3, (H - 4) // 2))
             sel = max(0, min(sel, len(metas) - 1))
             if sel < top:
@@ -676,21 +728,7 @@ def run_interactive(metas):
                 if idx >= len(metas):
                     break
                 m = metas[idx]
-                link = m.get("link")
-                label = "[main] " if m.get("main") else ""
-                if link:
-                    indent = "  " * min(5, m["depth"])
-                    label = f'{indent}↳ {link["name"]} [{link["kind"]}] '
-                prefix = f"{(m['last'] or '')[:16]:16}  {m['_idle']:>6} idle  {m['id'][:8]}  "
-                cwd = _short_cwd(m.get("cwd"))
-                budget = max(10, (W - 2) - len(prefix))
-                cwd_w = min(len(cwd), max(12, budget // 2))
-                title_w = max(6, budget - cwd_w - 2)
-                if W < 84:
-                    prefix = m["id"][:8] + "  "
-                    title_w = max(16, W - len(prefix) - cwd_w - 5)
-                title = (label + m["title"])[:title_w].ljust(title_w)
-                row = prefix + title + "  " + cwd[-cwd_w:]  # path tail = the distinguishing part
+                row = tree_row(m, W - 2) if tree else list_row(m, W)
                 stdscr.addstr(1 + i, 0, (" " + row).ljust(W - 1)[: W - 1],
                               sel_attr if idx == sel else curses.A_NORMAL)
 
@@ -732,6 +770,13 @@ def run_interactive(metas):
             k = stdscr.getch()
             if k in (ord("q"), 27):
                 return None
+            elif k == ord("t"):
+                tree = not tree
+            elif tree and k == curses.KEY_LEFT and link:
+                sel = positions.get(link["parent"]["id"], sel)
+            elif tree and k == curses.KEY_RIGHT and sel + 1 < len(metas):
+                if metas[sel + 1]["depth"] > m["depth"]:
+                    sel += 1
             elif k in (curses.KEY_UP, ord("k")):
                 sel -= 1
             elif k in (curses.KEY_DOWN, ord("j")):

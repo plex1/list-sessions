@@ -70,6 +70,24 @@ eval "$(list-sessions -i)"     # browse, hit Enter, drop into that session
 Combine with `--all` to browse every project at once (rows are tagged with the
 launch dir, and the printed command `cd`s into the right directory first).
 
+### Visual branch tree
+
+Press `t` to switch between the list and the tree. Both views keep your
+selection, recent prompts and session actions. In the tree, `←` jumps to the
+parent and `→` to the first child. Use `↑` and `↓` to visit other branches.
+
+```text
+● [main] Improve compiler performance                  c209a7c7
+├──● parser [subtree src/parser]                       85f42c1a
+│  └──● fast-path [branch] · merged c3df029e           6042cfc1
+└──● review [fork]                                     bd4c5b97
+○ Standalone session                                   71ca0ff3
+```
+
+Lines show the session relationships recorded by this picker. A merged
+commit ID marks the last Git merge the picker verified. Independent
+sessions appear as open circles.
+
 ### Branch and merge sessions
 
 Run `list-sessions -i` and highlight a conversation. The first session you
