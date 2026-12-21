@@ -24,8 +24,9 @@ Press a to switch the child agent (Claude or Codex) for f, b or s.
 Switching agents requires confirming a handover preview before sharing.
 Enter resumes the original agent and m always returns to the recorded parent.
 For b and s, choose a repository or submodule before entering the name.
-Inside a Git checkout, -i also finds sessions launched in parent directories
-that visited this checkout. For those sessions, branching defaults to this repo.
+By default -i shows local sessions and their linked families. Inside Git,
+press u to include or hide sessions launched in parent directories that
+visited this checkout. For those sessions, branching defaults to this repo.
 For a detached HEAD, the agent creates a separate worktree to receive merges.
 Press Enter to resume directly in the session's launch directory.
 Press p to print a resume command for an existing session.
@@ -45,6 +46,7 @@ import uuid
 from collections import deque
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 from typing import NamedTuple, Optional
 
@@ -427,14 +429,11 @@ def load_links():
     return links
 
 
-def local_sessions(directory, codex=None):
-    """Look up conversations by their launch directory, even across Git roots."""
+def local_sessions(directory, codex=None, *, ancestor_repo=None):
+    """Only search parent directories when the user requests a wider view."""
     directory = Path(directory).resolve()
-    try:
-        repo = Path(git(directory, "rev-parse", "--show-toplevel")).resolve()
-    except (OSError, SessionError):
-        return interactive_rows([ROOT / encode(directory)], codex=codex)
-    return interactive_rows([ROOT / encode(directory)], local_dir=directory, repo=repo, codex=codex)
+    return interactive_rows([ROOT / encode(directory)], codex=codex, repo=ancestor_repo,
+                            local_dir=directory if ancestor_repo else None)
 
 
 def visited_repo(row, repo):
@@ -1239,7 +1238,7 @@ def tree_row(row, width):
     return f'{line:<{space}}  {short_id(row)}'
 
 
-def run_interactive(metas):
+def run_interactive(local_rows, load_ancestors=None):
     """Curses browser: arrow through sessions; preview recent prompts below.
 
     Returns an (action, meta) pair or None (quit).
@@ -1262,10 +1261,29 @@ def run_interactive(metas):
             sel_attr = curses.A_REVERSE
             bar_attr = curses.A_REVERSE
 
+        metas = local_rows
+        expanded = False
+        expanded_rows = None
         positions = {session_key(row): index for index, row in enumerate(metas)}
         tree = False
         child_agent = None
         sel, top = 0, 0
+
+        def toggle_parents():
+            nonlocal expanded, expanded_rows, metas, positions, sel, top, child_agent
+            previous = session_key(metas[sel]) if metas else None
+            if expanded_rows is None:
+                stdscr.addstr(0, 0, " Searching parent directories…".ljust(W - 1), bar_attr)
+                stdscr.refresh()
+                expanded_rows = load_ancestors()
+            expanded = not expanded
+            metas = expanded_rows if expanded else local_rows
+            positions = {session_key(row): index for index, row in enumerate(metas)}
+            if previous not in positions:
+                child_agent = None
+            sel = positions.get(previous, 0)
+            top = 0
+
         while True:
             stdscr.erase()
             H, W = stdscr.getmaxyx()
@@ -1276,9 +1294,23 @@ def run_interactive(metas):
                     return None
                 continue
 
-            header = (" Tree · t list · ↑↓ move · q quit · ← parent · → child · Enter resume "
-                      if tree else " t tree · ↑↓ move · q quit · Enter resume · PgUp/PgDn · g/G top/end ")
+            scope = f"u parent dirs {'ON' if expanded else 'off'} · " if load_ancestors else ""
+            header = (f" Tree · t list · {scope}↑↓ move · q quit · ← parent · → child · Enter resume "
+                      if tree else f" t tree · {scope}↑↓ move · q quit · Enter resume · PgUp/PgDn · g/G top/end ")
             stdscr.addstr(0, 0, header.ljust(W - 1)[: W - 1], bar_attr)
+            if not metas:
+                message = "No local or matching parent sessions." if expanded else "No local sessions."
+                hint = "u hide parent directories" if expanded else "u search parent directories"
+                stdscr.addstr(2, 0, " " + message)
+                stdscr.addstr(4, 0, " " + hint + " · q quit")
+                stdscr.addstr(5, 0, " All projects: list-sessions -ai")
+                stdscr.refresh()
+                k = stdscr.getch()
+                if k in (ord("q"), 27):
+                    return None
+                if k == ord("u") and load_ancestors:
+                    toggle_parents()
+                continue
             list_h = min(len(metas), max(3, (H - 4) // 2))
             sel = max(0, min(sel, len(metas) - 1))
             if sel < top:
@@ -1339,6 +1371,9 @@ def run_interactive(metas):
             k = stdscr.getch()
             if k in (ord("q"), 27):
                 return None
+            elif k == ord("u") and load_ancestors:
+                toggle_parents()
+                continue
             elif k == ord("a"):
                 child_agent = "codex" if destination == "claude" else "claude"
             elif k == ord("t"):
@@ -1430,18 +1465,26 @@ def main(argv) -> int:
 
     # Interactive mode handles --all itself (cross-project browse), so check it first.
     if interactive:
+        load_ancestors = None
         if show_all:
             metas = interactive_rows(project_dirs, show_all=True, codex=codex)
         elif target:
             metas = interactive_rows([resolve_pdir(target, codex)], codex=codex)
         else:
-            metas = local_sessions(Path.cwd(), codex)
-        if not metas:
+            directory = Path.cwd()
+            metas = local_sessions(directory, codex)
+            try:
+                repo = Path(git(directory, "rev-parse", "--show-toplevel")).resolve()
+            except (OSError, SessionError):
+                pass
+            else:
+                load_ancestors = partial(local_sessions, directory, codex, ancestor_repo=repo)
+        if not metas and not load_ancestors:
             print("No sessions found. Try list-sessions -ai", file=sys.stderr)
             return 1
         try:
             with interactive_terminal():
-                selected = run_interactive(metas)
+                selected = run_interactive(metas, load_ancestors=load_ancestors)
                 if not selected:
                     return 0
                 action, chosen = selected

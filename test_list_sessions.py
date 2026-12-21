@@ -59,6 +59,7 @@ class SessionTests(SessionFixture):
             with self.subTest(flags=flags), patch.object(sessions, "run_interactive", return_value=None) as picker:
                 self.assertEqual(sessions.main(flags), 0)
                 rows = picker.call_args.args[0]
+                self.assertIsNone(picker.call_args.kwargs["load_ancestors"])
                 self.assertEqual({row["cwd"] for row in rows}, {str(self.repo), str(other)})
 
     def test_invalid_combined_flag_is_rejected(self):
@@ -137,6 +138,42 @@ class SessionTests(SessionFixture):
             self.assertEqual(sessions.run_interactive(rows), ("resume", rows[1]))
             self.assertEqual(sessions.run_interactive(rows), ("resume", rows[0]))
         self.assertTrue(any("└──● [Claude] child" in call.args[2] for call in screen.addstr.call_args_list))
+
+    def test_parent_toggle_in_empty_picker_is_lazy_and_cached(self):
+        import curses
+        from unittest.mock import Mock
+
+        rows = self.rows()
+        load = Mock(return_value=rows)
+        screen = Mock()
+        screen.getmaxyx.return_value = (8, 40)
+        screen.getch.side_effect = map(ord, "quuub")
+        with patch("sys.stdin.isatty", return_value=True), patch("sys.stdout.isatty", return_value=True), \
+                patch.object(curses, "wrapper", lambda draw: draw(screen)), patch.object(curses, "curs_set"):
+            self.assertIsNone(sessions.run_interactive([], load))
+            load.assert_not_called()
+            action, row = sessions.run_interactive([], load)
+        load.assert_called_once_with()
+        self.assertEqual((action, row["id"]), ("branch", self.parent["id"]))
+        self.assertTrue(any("u search parent" in call.args[2] for call in screen.addstr.call_args_list))
+
+    def test_parent_toggle_in_tree_preserves_selection_and_hides_visitors(self):
+        import curses
+        from unittest.mock import Mock
+
+        child = sessions.new_link(self.parent, "fork", "child")
+        sessions.save_link(child)
+        self.write_session(child["child"])
+        rows = self.rows()
+        visitor = dict(rows[0], id=str(uuid.uuid4()))
+        load = Mock(return_value=rows + [visitor])
+        screen = Mock()
+        screen.getmaxyx.return_value = (24, 80)
+        screen.getch.side_effect = map(ord, "tjup" "tuGaup")
+        with patch("sys.stdin.isatty", return_value=True), patch("sys.stdout.isatty", return_value=True), \
+                patch.object(curses, "wrapper", lambda draw: draw(screen)), patch.object(curses, "curs_set"):
+            self.assertEqual(sessions.run_interactive(rows, load), ("print", rows[1]))
+            self.assertEqual(sessions.run_interactive(rows, load), ("print", rows[0]))
 
     def test_conversation_fork_and_merge(self):
         with patch.object(sessions, "claude") as agent, patch(
@@ -314,7 +351,8 @@ class GitTests(GitFixture):
         with patch.object(sessions.Path, "cwd", return_value=source), \
                 patch.object(sessions, "run_interactive", return_value=None) as picker:
             self.assertEqual(sessions.main(["-i"]), 0)
-        rows = picker.call_args.args[0]
+        self.assertEqual(picker.call_args.args[0], [])
+        rows = picker.call_args.kwargs["load_ancestors"]()
         self.assertEqual([row["id"] for row in rows], [visitor["id"]])
         self.assertEqual(sessions.reference(rows[0]), dict(visitor, agent="claude"))
         with patch("builtins.input", return_value=""):
@@ -334,7 +372,8 @@ class GitTests(GitFixture):
         parsed = sessions.parse(path, keep_prompts=12)
         self.assertEqual(parsed["last"], trace["timestamp"])
         self.assertEqual(parsed["cwds"], [str(self.repo.parent)])
-        self.assertEqual([r["id"] for r in sessions.local_sessions(self.repo)], [self.parent["id"]])
+        self.assertEqual([r["id"] for r in sessions.local_sessions(self.repo, ancestor_repo=self.repo)],
+                         [self.parent["id"]])
 
     def test_local_picker_preserves_families_and_defaults_to_nested_repo(self):
         outer, source = self.detached_submodule()
@@ -349,6 +388,8 @@ class GitTests(GitFixture):
         sessions.save_link(link)
         self.write_session(link["child"])
         rows = sessions.local_sessions(source / "src")
+        self.assertEqual([r["id"] for r in rows], [direct["id"]])
+        rows = sessions.local_sessions(source / "src", ancestor_repo=source)
         self.assertEqual([r["id"] for r in rows],
                          [direct["id"], visitor["id"], link["child"]["id"], farther["id"]])
         self.assertEqual(rows[2]["depth"], 1)

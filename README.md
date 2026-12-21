@@ -63,6 +63,8 @@ prompts. Use `list-sessions -ai` (or `-ia`) to browse every project.
   launch directory. Your shell stays in the original directory when you exit.
 - `p` prints the corresponding `claude --resume` or `codex resume` command.
 - `t` toggles the tree. Highlight a branch and press `Enter` to reopen its worktree.
+- `u` toggles sessions from parent directories that visited the current Git
+  checkout. This starts **off** each time you run `list-sessions -i`.
 - `a` switches the **child agent** shown in the footer for the next `f`, `b`
   or `s`. Moving to another row restores the default, the highlighted agent.
   The command-line flag `-a` means all projects.
@@ -78,10 +80,17 @@ cd rtlscout/deps/spire-hdl
 list-sessions -i
 ```
 
-Inside Git, `-i` shows local sessions first, followed by sessions launched in
-ancestor directories whose transcripts record a working directory in this
-checkout. It checks the nearest ancestors first and keeps linked branches
-together. A path mentioned only in a prompt does not count as a visit.
+`-i` starts with sessions launched in `spire-hdl` and their linked families.
+You can branch directly from a session started here. If you want to use a
+session from a parent workspace, press **`u`** in the list or tree. This also
+works when the local list is empty.
+
+With `u parent dirs ON`, the picker also shows sessions launched in ancestor
+directories whose transcripts record a working directory in this checkout.
+It checks the nearest ancestors first. A path mentioned only in a prompt does
+not count as a visit. Press `u` again to hide these extra sessions. Linked
+parents and children stay together in either view. `-ai` still shows all
+projects.
 
 Select the workspace session and press `b` or `s`. The repository prompt
 defaults to the checkout where you ran the picker. Press Enter to accept it,
@@ -267,8 +276,9 @@ back, select the **child** and press `m`. Each merge goes up one level.
 
 ### Cross-agent MLIR workflow
 
-1. From `rtlscout/deps/spire-hdl`, run `list-sessions -i`. Select your Claude
-   development session. If it isn't listed, use `list-sessions -ai`.
+1. From `rtlscout/deps/spire-hdl`, run `list-sessions -i`. Select your local
+   Claude development session, or press `u` to include sessions from parent
+   directories that visited this checkout. Use `-ai` to search all projects.
 2. Press `a` until the footer shows `child [Codex]`, then `b`. Choose
    `spire-hdl` as the repository, name the branch `to-mlir`, confirm the
    plan and review the handover. Approve sharing to create the worktree
