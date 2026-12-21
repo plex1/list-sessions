@@ -1070,9 +1070,47 @@ def tracked_key(pane):
         if not isinstance(marker["pid"], int) or marker["pid"] <= 0:
             return None
         os.kill(marker["pid"], 0)
-        return marker["agent"], marker["id"]
-    except (OSError, KeyError, ValueError, TypeError, SessionError):
+        if marker["agent"] in AGENTS:
+            return marker["agent"], str(uuid.UUID(marker["id"]))
+    except (OSError, KeyError, ValueError, TypeError, AttributeError, OverflowError, SessionError):
         return None
+
+
+def live_pane_key(pane):
+    """Resolve conflicting Claude fork IDs without matching by directory or title."""
+    reported = pane_key(pane)
+    tracked = tracked_key(pane)
+    if not reported or not tracked or reported == tracked:
+        return reported or tracked
+    if reported[0] != "claude":
+        return reported
+
+    # Herdr can report a different ID for --resume --fork-session --session-id.
+    # Ask Claude's foreground process records which session is actually active.
+    # This also respects a subsequent /resume in the same terminal.
+    try:
+        info = herdr("pane", "process-info", "--pane", pane["pane_id"])["process_info"]
+        if info["pane_id"] != pane["pane_id"]:
+            return reported
+        live = set()
+        for process in info["foreground_processes"]:
+            pid = int(process["pid"])
+            path = ROOT.parent / "sessions" / f"{pid}.json"
+            try:
+                record = json.loads(path.read_text())
+                if record["pid"] == pid:
+                    live.add(("claude", str(uuid.UUID(record["sessionId"]))))
+            except (OSError, KeyError, TypeError, ValueError, AttributeError):
+                continue
+        if len(live) == 1:
+            return live.pop()
+    except (SessionError, KeyError, TypeError, ValueError):
+        pass
+    # Older installations may lack process records. Prefer a real transcript
+    # over an unrecognized ID when our live launcher owns this terminal.
+    if not any(ROOT.glob(f"*/{reported[1]}.jsonl")) and any(ROOT.glob(f"*/{tracked[1]}.jsonl")):
+        return tracked
+    return reported
 
 
 class Herdr:
@@ -1105,7 +1143,7 @@ class Herdr:
             if pane["pane_id"] == self.pane:
                 current = pane
                 continue
-            key = pane_key(pane) if pane.get("agent_session") else tracked_key(pane)
+            key = live_pane_key(pane)
             if key:
                 active[key] = pane
         if not current or current["workspace_id"] != self.workspace or current["tab_id"] != self.tab:

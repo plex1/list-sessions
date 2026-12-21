@@ -3,6 +3,7 @@ import curses
 import json
 import os
 import shlex
+import uuid
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -70,6 +71,56 @@ class HerdrTests(base.SessionFixture):
         tabs.dispatch("resume", self.parent)
         self.assertEqual(self.calls[-1], ("agent", "focus", "w1:p3"))
         self.assertFalse(any(c[:2] == ("tab", "create") for c in self.calls))
+
+    def test_claude_fork_id_mismatch_uses_foreground_session(self):
+        child = sessions.new_link(self.parent, "fork", "to_mlir")["child"]
+        self.write_session(child)
+        reported = dict(child, id=str(uuid.uuid4()))
+        self.panes.append(pane(2, reported, "working"))
+        marker = sessions.tab_state("term_2")
+        marker.parent.mkdir(parents=True)
+        marker.write_text(json.dumps(dict(pid=os.getpid(), agent="claude", id=child["id"])))
+        record = sessions.ROOT.parent / "sessions/1234.json"
+        record.parent.mkdir()
+        record.write_text(json.dumps(dict(pid=1234, sessionId=child["id"])))
+        run = self.api.side_effect
+
+        def cli(*args):
+            if args[:2] == ("pane", "process-info"):
+                self.assertEqual(args[2:], ("--pane", "w1:p2"))
+                return dict(process_info=dict(pane_id="w1:p2", foreground_processes=[
+                    dict(pid=os.getpid()), dict(pid=1234)]))
+            return run(*args)
+
+        self.api.side_effect = cli
+        tabs = sessions.Herdr()
+        self.assertEqual(tabs.status(child), "Working")
+        self.assertEqual(tabs.status(reported), "Closed")
+        tabs.dispatch("resume", child)
+        self.assertEqual(self.calls[-1], ("agent", "focus", "w1:p2"))
+        with self.assertRaisesRegex(sessions.SessionError, "not idle"):
+            tabs.prompt_parent(child, "task")
+        # A user may subsequently switch to another conversation in this tab.
+        record.write_text(json.dumps(dict(pid=1234, sessionId=self.parent["id"])))
+        tabs.poll()
+        self.assertEqual(tabs.status(child), "Closed")
+        self.assertEqual(tabs.status(self.parent), "Working")
+
+    def test_unrecognized_herdr_id_needs_live_launcher_and_transcript(self):
+        reported = dict(self.parent, id=str(uuid.uuid4()))
+        self.panes.append(pane(2, reported, "working"))
+        marker = sessions.tab_state("term_2")
+        marker.parent.mkdir(parents=True)
+        marker.write_text(json.dumps(dict(pid=os.getpid(), agent="claude", id=self.parent["id"])))
+        tabs = sessions.Herdr()
+        self.assertEqual(tabs.status(self.parent), "Working")
+        with patch("os.kill", side_effect=ProcessLookupError):
+            tabs.poll()
+        self.assertEqual(tabs.status(self.parent), "Closed")
+        self.write_session(reported)
+        tabs.poll()
+        self.assertEqual(tabs.status(reported), "Working")
+        self.assertEqual(tabs.status(self.parent), "Closed")
 
     def test_job_is_bound_to_new_terminal_and_cleans_up(self):
         tabs = sessions.Herdr()

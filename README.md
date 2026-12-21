@@ -109,9 +109,10 @@ key inside the picker still prints a resume command and exits.
 The status column shows Herdr's reported agent state, such as `Working`,
 `Blocked`, `Idle` or `Done`. `Open` means a tracked tab has no reported
 agent state yet. `Closed` means the picker found no matching live session.
-Herdr can omit session IDs for some externally started agents. The picker
-tracks its own launches in that case. For other tabs, it needs an agent and
-session ID match. Two conversations can share the same directory.
+Herdr can omit a session ID or report a different ID for a Claude fork.
+The picker tracks its own launches and checks Claude's foreground session
+records when the IDs disagree. For externally started agents, it needs an
+agent and session ID match. Two conversations can share the same directory.
 
 ### Start inside a nested repository
 
