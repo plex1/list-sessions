@@ -17,6 +17,9 @@ Usage:
 
 Interactive mode: ↑/↓ (or j/k) to move, PgUp/PgDn, g/G for top/bottom, q to quit.
 t toggles the branch tree. In the tree, ← jumps to the parent and → to the first child.
+Press d in the tree to show or hide launch directories. The preview shows
+the default branch repository, Git state and any recorded merge destination.
+On short screens, Tab cycles through additional preview details.
 f forks a conversation in place, b branches into a Git worktree, s splits a
 tracked subtree into a worktree, and m asks the child for a handover before
 the parent reviews and merges the work.
@@ -42,6 +45,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import unicodedata
 import uuid
 from collections import deque
 from contextlib import contextmanager
@@ -568,14 +572,24 @@ def submodules(repo):
             yield from submodules(directory)
 
 
-def branch_directory(row):
-    """Choose the Git source independently of the conversation's parent."""
+def branch_sources(row):
+    """Share repository defaults between the preview and the branch prompt."""
     cwd = Path(row["cwd"]).resolve()
     try:
         repo = Path(git(cwd, "rev-parse", "--show-toplevel")).resolve()
     except SessionError:
         repo = None
+    if repo:
+        return cwd, repo, []
+    paths = [row.get("preferred_repo") or Path.cwd(), *map(Path, reversed(row.get("cwds", [])))]
+    visited = [(path, True) for path in dict.fromkeys(paths)
+               if cwd in path.parents and (path / ".git").exists()]
+    return cwd, None, visited
 
+
+def branch_directory(row):
+    """Choose the Git source independently of the conversation's parent."""
+    cwd, repo, choices = branch_sources(row)
     preferred = row.get("preferred_repo")
     if repo:
         print(f"Git repository: {repo}")
@@ -597,9 +611,6 @@ def branch_directory(row):
     else:
         # Offer recently visited checkouts without scanning the whole workspace.
         print(f"Git repository under {cwd} (or enter a relative path)")
-        paths = [preferred or Path.cwd(), *map(Path, reversed(row.get("cwds", [])))]
-        choices = [(path, True) for path in dict.fromkeys(paths)
-                   if cwd in path.parents and (path / ".git").exists()]
         for number, (directory, _) in enumerate(choices, start=1):
             print(f"  {number}  {directory.relative_to(cwd)}")
 
@@ -1238,6 +1249,114 @@ def tree_row(row, width):
     return f'{line:<{space}}  {short_id(row)}'
 
 
+def fit_text(text, width, *, tail=False, pad=False):
+    """Keep paths and wide glyphs within a terminal row."""
+    text = "".join(c if c.isprintable() else " " for c in text)
+
+    def cells(c):
+        if unicodedata.combining(c):
+            return 0
+        return 2 if unicodedata.east_asian_width(c) in ("F", "W") else 1
+
+    length = sum(map(cells, text))
+    if length <= width:
+        return text + " " * (width - length) if pad else text
+    remaining = width - 1
+    part = []
+    for c in reversed(text) if tail else text:
+        remaining -= cells(c)
+        if remaining < 0:
+            break
+        part.append(c)
+    return "…" + "".join(reversed(part)) if tail else "".join(part) + "…"
+
+
+def fit_path(path, width):
+    """Prefer a complete path suffix when eliding long directory names."""
+    text = fit_text(path, width, tail=True)
+    if text.startswith("…"):
+        slash = text.find("/")
+        if 0 < slash <= width // 2:
+            return "…" + text[slash:]
+    return text
+
+
+def tree_directory(row, has_children, width):
+    """Continue the tree guides under each node, including the last sibling."""
+    connector = row["connector"]
+    guides = connector[:-3]
+    if connector:
+        guides += "│  " if connector.endswith("├──") else "   "
+    guides += "│  " if has_children else "   "
+    guides = fit_text(guides, max(4, width - 24), tail=True)
+    folder = _short_cwd(row.get("cwd"))
+    return guides + "📁 " + fit_path(folder, width - len(guides) - 3)
+
+
+def preview_git(repo):
+    try:
+        submodule = git(repo, "rev-parse", "--show-superproject-working-tree")
+        branch = git(repo, "branch", "--show-current")
+        return branch, (branch or "Detached HEAD") + (" (submodule)" if submodule else "")
+    except (OSError, SessionError, ValueError):
+        return None, "Unavailable"
+
+
+def preview_fields(row):
+    """Describe the selected session without changing the repository or link."""
+    link = row.get("link")
+    name = link["name"] + " [" + link["kind"] + "]" if link else row["title"]
+    fields = [("Session", f"[{AGENTS[owner(row)]}] {name}")]
+    launch = row.get("cwd")
+    current = str(Path.cwd())
+    repo = None
+    state = "No default repository"
+    branch = None
+    if launch:
+        try:
+            _, root, choices = branch_sources(row)
+            repo = row.get("preferred_repo") or root or (choices[0][0] if choices else None)
+            if repo:
+                branch, state = preview_git(repo)
+        except (OSError, RuntimeError, SessionError, ValueError):
+            state = "Unavailable"
+    else:
+        state = "Unknown launch directory"
+
+    # Group identical locations, keeping the merge folder explicit.
+    paths = {}
+    for label, path in (("Launched in", launch or "?"), ("Current dir", current), ("Branch repo", repo)):
+        if path:
+            paths.setdefault(str(path), []).append(label)
+    for path, labels in paths.items():
+        if len(labels) > 1:
+            short = {"Launched in": "Launch", "Current dir": "Current", "Branch repo": "Repo"}
+            labels = [short[label] for label in labels]
+        fields.append((" + ".join(labels), _short_cwd(path)))
+    # An ancestor worktree may itself have visited a nested repository.
+    # Its merge source remains the recorded worktree, even when b defaults elsewhere.
+    if link and link["kind"] != "fork" and repo and Path(link["worktree"]) != repo:
+        fields.append(("Repo state", state))
+        branch, state = preview_git(link["worktree"])
+    fields.append(("Git branch" if branch else "Git state", state))
+    if link:
+        parent = link["parent"]
+        main = link["main"]
+        lineage = "(main)" if session_key(main) == session_key(parent) else f"· main {short_id(main)}"
+        fields.append(("Parent agent", f"{AGENTS[owner(parent)]} {short_id(parent)} {lineage}"))
+        if link["kind"] == "fork":
+            fields.append(("Merge into", "Parent conversation only · shared files"))
+        else:
+            if link["branch"] != branch:
+                fields.append(("Expected", link["branch"]))
+            fields.extend([("Merge into", link["target"]), ("Merge folder", _short_cwd(link["repo"]))])
+            if link["kind"] == "subtree":
+                fields.append(("Subtree", link["prefix"]))
+            if link.get("last_merge"):
+                fields.append(("Last merged", link["last_merge"][:12]))
+    return fields
+
+
 def run_interactive(local_rows, load_ancestors=None):
     """Curses browser: arrow through sessions; preview recent prompts below.
 
@@ -1265,7 +1384,9 @@ def run_interactive(local_rows, load_ancestors=None):
         expanded = False
         expanded_rows = None
         positions = {session_key(row): index for index, row in enumerate(metas)}
-        tree = False
+        tree = directories = False
+        preview_row = None
+        page = 0
         child_agent = None
         sel, top = 0, 0
 
@@ -1295,7 +1416,8 @@ def run_interactive(local_rows, load_ancestors=None):
                 continue
 
             scope = f"u parent dirs {'ON' if expanded else 'off'} · " if load_ancestors else ""
-            header = (f" Tree · t list · {scope}↑↓ move · q quit · ← parent · → child · Enter resume "
+            dirs = "d hide dirs" if directories else "d show dirs"
+            header = (f" Tree · t list · {dirs} · {scope}← parent · → child · q quit · Enter resume "
                       if tree else f" t tree · {scope}↑↓ move · q quit · Enter resume · PgUp/PgDn · g/G top/end ")
             stdscr.addstr(0, 0, header.ljust(W - 1)[: W - 1], bar_attr)
             if not metas:
@@ -1311,40 +1433,54 @@ def run_interactive(local_rows, load_ancestors=None):
                 if k == ord("u") and load_ancestors:
                     toggle_parents()
                 continue
-            list_h = min(len(metas), max(3, (H - 4) // 2))
             sel = max(0, min(sel, len(metas) - 1))
-            if sel < top:
-                top = sel
-            if sel >= top + list_h:
-                top = sel - list_h + 1
-
+            m = metas[sel]
+            link = m.get("link")
+            if m is not preview_row:
+                fields = preview_fields(m)
+                preview_row = m
+                page = 0
+            stride = 2 if tree and directories else 1
+            # Keep the selection and its directory together. Reserve space for
+            # the preview and a recent prompt before adding more tree rows.
+            budget = min((H - 4) // 2, H - 4 - len(fields))
+            list_h = min(len(metas), max(1, budget // stride))
+            top = max(0, min(top, sel, len(metas) - list_h))
+            top = max(top, sel - list_h + 1)
             for i in range(list_h):
                 idx = top + i
-                if idx >= len(metas):
-                    break
-                m = metas[idx]
-                row = tree_row(m, W - 2) if tree else list_row(m, W)
-                stdscr.addstr(1 + i, 0, (" " + row).ljust(W - 1)[: W - 1],
-                              sel_attr if idx == sel else curses.A_NORMAL)
+                item = metas[idx]
+                row = tree_row(item, W - 2) if tree else list_row(item, W)
+                y = 1 + i * stride
+                attr = sel_attr if idx == sel else curses.A_NORMAL
+                stdscr.addstr(y, 0, fit_text(" " + row, W - 1, pad=True), attr)
+                if stride == 2:
+                    children = idx + 1 < len(metas) and metas[idx + 1]["depth"] > item["depth"]
+                    directory = tree_directory(item, children, W - 2)
+                    stdscr.addstr(y + 1, 0, fit_text(" " + directory, W - 1, pad=True), attr)
 
-            seprow = 1 + list_h
-            m = metas[sel]
-            cwdtxt = f"  ·  {m['cwd']}" if m.get("cwd") else ""
-            link = m.get("link")
-            heading = (f'{link["name"]} ← {short_id(link["parent"])} · main {short_id(link["main"])}'
-                       if link else "recent prompts")
-            if not link and m.get("preferred_repo"):
-                heading = f'from {Path(m["cwd"]).name} · recent prompts'
-            if link and link.get("last_merge"):
-                heading += f' · merged {link["last_merge"][:8]}'
-            stdscr.addstr(
-                seprow, 0,
-                f" {heading}  ·  {m['id']}  ·  {m['n']} lines · active {m['_span']} · idle {m['_idle']}{cwdtxt} ".ljust(W - 1)[: W - 1],
-                bar_attr,
-            )
+            seprow = 1 + list_h * stride
+            capacity = H - seprow - 2  # Exclude the session heading and footer.
+            pages = (len(fields) - 2) // capacity + 1
+            page %= pages
+            start = 1 + page * capacity
+            visible = fields[start:start + capacity]
+            label_width = 12 if W <= 80 else max(12, max(len(label) for label, _ in fields))
+            heading = f" {'Session':<{label_width}}  " + fields[0][1]
+            stdscr.addstr(seprow, 0, fit_text(heading, W - 1, pad=True), bar_attr)
+            for i, (label, value) in enumerate(visible):
+                prefix = f" {label:<{label_width}}  "
+                fit = fit_path if value.startswith(("/", "~/")) else fit_text
+                text = fit(value, W - 1 - len(prefix))
+                stdscr.addstr(seprow + 1 + i, 0, prefix + text)
 
-            detail_top = seprow + 1
+            detail_top = seprow + 1 + len(visible)
             detail_h = H - detail_top - 1
+            if detail_h >= 2:
+                stats = f" {m['id']} · {m['n']} lines · active {m['_span']} · idle {m['_idle']}"
+                stdscr.addstr(detail_top, 0, stats[:W - 1], curses.A_DIM)
+                detail_top += 1
+                detail_h -= 1
             wrapped = []
             prompts = m["prompts"]
             for j, p in enumerate(prompts):
@@ -1356,15 +1492,19 @@ def run_interactive(local_rows, load_ancestors=None):
                 wrapped.append("")
             if not wrapped:
                 wrapped = ["(no prompts found in this session)"]
-            view = wrapped[-detail_h:] if len(wrapped) > detail_h else wrapped
+            if not wrapped[-1]:
+                wrapped.pop()
+            view = wrapped[-detail_h:] if detail_h else []
             for i, ln in enumerate(view):
                 attr = curses.A_BOLD if ln.startswith("▶") else curses.A_NORMAL
-                stdscr.addstr(detail_top + i, 0, (" " + ln)[: W - 1], attr)
+                stdscr.addstr(detail_top + i, 0, fit_text(" " + ln, W - 1), attr)
 
             destination = child_agent or owner(m)
             actions = f" a child [{AGENTS[destination]}]  f fork  b branch  s subtree  m merge"
             if not m.get("pending"):
                 actions += "  p print command"
+            if pages > 1:
+                actions = f" Tab details {page + 1}/{pages} ·" + actions
             stdscr.addstr(H - 1, 0, f"{actions}    {sel + 1}/{len(metas)}"[: W - 1])
             stdscr.refresh()
 
@@ -1378,6 +1518,10 @@ def run_interactive(local_rows, load_ancestors=None):
                 child_agent = "codex" if destination == "claude" else "claude"
             elif k == ord("t"):
                 tree = not tree
+            elif tree and k == ord("d"):
+                directories = not directories
+            elif k == 9:
+                page = (page + 1) % pages
             elif tree and k == curses.KEY_LEFT and link:
                 sel = positions.get(session_key(link["parent"]), sel)
             elif tree and k == curses.KEY_RIGHT and sel + 1 < len(metas):

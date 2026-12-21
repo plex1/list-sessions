@@ -238,6 +238,13 @@ class MixedGitTests(base.GitFixture):
             self.assertEqual(sessions.owner(child), target)
             link = child["link"]
             self.assertEqual(sessions.owner(link["parent"]), source)
+            preview = dict(sessions.preview_fields(child))
+            self.assertIn(sessions.AGENTS[source], preview["Parent agent"])
+            self.assertIn(sessions.AGENTS[target], preview["Session"])
+            self.assertEqual(preview["Merge folder"], link["repo"])
+            self.assertEqual(preview["Merge into"], link["target"])
+            if kind == "subtree":
+                self.assertEqual(preview["Subtree"], "src/lib")
             self.assertIn("[" + sessions.AGENTS[target] + "]", sessions.tree_row(child, 80))
             root = Path(child["cwd"])
             (root / ("code" if kind == "subtree" else "src/lib/code")).write_text("integrated\n")

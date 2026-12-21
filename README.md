@@ -63,6 +63,8 @@ prompts. Use `list-sessions -ai` (or `-ia`) to browse every project.
   launch directory. Your shell stays in the original directory when you exit.
 - `p` prints the corresponding `claude --resume` or `codex resume` command.
 - `t` toggles the tree. Highlight a branch and press `Enter` to reopen its worktree.
+- `d` in the tree shows or hides a launch directory beneath each session.
+- `Tab` cycles through preview details when the terminal is too short to show them all.
 - `u` toggles sessions from parent directories that visited the current Git
   checkout. This starts **off** each time you run `list-sessions -i`.
 - `a` switches the **child agent** shown in the footer for the next `f`, `b`
@@ -115,6 +117,50 @@ parent and `→` to the first child. Use `↑` and `↓` to visit other branches
 Lines show the session relationships recorded by this picker. A merged
 commit ID marks the last Git merge the picker verified. Independent
 sessions appear as open circles.
+
+Press `d` in the tree to see which sessions share files. For example,
+`architecture-review` is a fork in the same worktree as `to-mlir`.
+
+```text
+● [Claude] [main] Spire HDL development
+│  📁 …/rtlscout/deps/spire-hdl
+└──● [Codex] to-mlir [branch]
+   │  📁 …/rtlscout.spire-hdl.sessions/to-mlir
+   └──● [Claude] architecture-review [fork]
+         📁 …/rtlscout.spire-hdl.sessions/to-mlir
+```
+
+### Read the preview before branching or merging
+
+The preview in both views shows the session's launch directory, the directory
+where you ran the picker and the default repository for `b` or `s`. Identical
+paths share a line. For a workspace session selected with `u`, you might see
+
+```text
+Session         [Claude] Spire HDL development
+Launched in     /scratch/farnold/eda_package
+Current + Repo  …/rtlscout/deps/spire-hdl
+Git state       Detached HEAD (submodule)
+```
+
+Highlight a branch or subtree to check where `m` will send the handover
+and merge the commits. A detached submodule uses an integration worktree,
+so the **merge folder** can differ from the parent agent's launch directory.
+
+```text
+Session        [Codex] to-mlir [branch]
+Launch + Repo  …/rtlscout.spire-hdl.sessions/to-mlir
+Current dir    …/rtlscout/deps/spire-hdl
+Git branch     sessions/to-mlir
+Parent agent   Claude 78b84bd0 (main)
+Merge into     session-bases/78b84bd0-ed4e4de495df
+Merge folder   …/rtlscout.spire-hdl.sessions/.base-78b84bd0-ed4e4de495df
+```
+
+The preview shows the checked-out branch and flags a different recorded
+branch as **Expected**. Subtrees also show the destination prefix. A plain
+fork returns its findings to the parent conversation without a Git merge.
+The picker rechecks the Git state when you request a merge.
 
 ### Branch and merge sessions
 

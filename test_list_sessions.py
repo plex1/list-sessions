@@ -121,6 +121,22 @@ class SessionTests(SessionFixture):
         self.assertEqual(len(narrow), 38)
         self.assertIn("└──● [Claude] nested", narrow)
         self.assertTrue(narrow.endswith(deep["id"][:8]))
+        self.assertTrue(sessions.tree_directory(rows[0], True, 70).startswith("│  📁 "))
+        self.assertTrue(sessions.tree_directory(rows[1], True, 70).startswith("│  │  📁 "))
+        self.assertTrue(sessions.tree_directory(rows[2], False, 70).startswith("│        📁 "))
+        self.assertEqual(sessions.fit_path("/a-very-long-directory/repo/项目", 13), "…/repo/项目")
+        self.assertEqual(sessions.fit_text("📁 /abc", 5), "📁 /…")
+
+    def test_conversation_preview_uses_shared_files(self):
+        link = sessions.new_link(self.parent, "fork", "architecture-review")
+        child = dict(link["child"], link=link, title="Review")
+        fields = dict(sessions.preview_fields(child))
+        self.assertIn("conversation only", fields["Merge into"])
+        self.assertNotIn("Merge folder", fields)
+        self.assertIn("Claude", fields["Parent agent"])
+        self.assertIn("architecture-review [fork]", fields["Session"])
+        missing = dict(child, cwd=str(self.repo / "missing"))
+        self.assertEqual(dict(sessions.preview_fields(missing))["Git state"], "Unavailable")
 
     def test_tree_toggle_and_navigation(self):
         import curses
@@ -309,6 +325,48 @@ class GitFixture(SessionFixture):
 
 
 class GitTests(GitFixture):
+    def test_directory_toggle_and_small_screen_details(self):
+        import curses
+        from unittest.mock import Mock
+
+        link = self.create(self.parent, "branch", "compiler")
+        rows = self.rows()
+        screen = Mock()
+        screen.getmaxyx.return_value = (8, 40)
+        screen.getch.side_effect = [ord("t"), ord("d"), curses.KEY_RIGHT, 9, 9,
+                                    ord("d"), ord("d"), curses.KEY_LEFT, curses.KEY_NPAGE, 10]
+        with patch("sys.stdin.isatty", return_value=True), patch("sys.stdout.isatty", return_value=True), \
+                patch.object(curses, "wrapper", lambda draw: draw(screen)), patch.object(curses, "curs_set"):
+            action, selected = sessions.run_interactive(rows)
+        self.assertEqual(action, "resume")
+        self.assertEqual(selected["id"], link["child"]["id"])
+        lines = []
+        for call in screen.addstr.call_args_list:
+            y, x, text = call.args[:3]
+            self.assertTrue(0 <= y < 8)
+            self.assertLessEqual(x + len(text) + text.count("📁"), 39)
+            lines.append(text)
+        self.assertTrue(any("📁" in line and "compiler" in line for line in lines))
+        self.assertTrue(any("Merge folder" in line for line in lines))
+        self.assertTrue(any("Tab details" in line for line in lines))
+
+    def test_preview_collapses_matching_directories_and_flags_changed_branch(self):
+        with patch.object(sessions.Path, "cwd", return_value=self.repo):
+            fields = dict(sessions.preview_fields(self.rows()[0]))
+        self.assertEqual(fields["Launch + Current + Repo"], str(self.repo))
+        self.assertEqual(fields["Git branch"], "main")
+        link = self.create(self.parent, "branch", "compiler")
+        fields = dict(sessions.preview_fields(dict(self.rows()[1], preferred_repo=self.repo)))
+        self.assertEqual(fields["Repo state"], "main")
+        self.assertEqual(fields["Git branch"], "sessions/compiler")
+        self.assertNotIn("Expected", fields)
+        sessions.git(link["worktree"], "checkout", "--detach")
+        fields = dict(sessions.preview_fields(self.rows()[1]))
+        self.assertEqual(fields["Git state"], "Detached HEAD")
+        self.assertEqual(fields["Expected"], "sessions/compiler")
+        self.assertEqual(fields["Merge into"], "main")
+        self.assertEqual(fields["Merge folder"], str(self.repo))
+
     def create(self, row, kind, name, prefix=""):
         link = sessions.new_link(row, kind, name, prefix)
         with patch.object(sessions, "claude", self.agent):
@@ -355,6 +413,11 @@ class GitTests(GitFixture):
         rows = picker.call_args.kwargs["load_ancestors"]()
         self.assertEqual([row["id"] for row in rows], [visitor["id"]])
         self.assertEqual(sessions.reference(rows[0]), dict(visitor, agent="claude"))
+        with patch.object(sessions.Path, "cwd", return_value=source):
+            fields = dict(sessions.preview_fields(rows[0]))
+        self.assertEqual(fields["Launched in"], str(workspace))
+        self.assertEqual(fields["Current + Repo"], str(source))
+        self.assertEqual(fields["Git state"], "Detached HEAD (submodule)")
         with patch("builtins.input", return_value=""):
             self.assertEqual(sessions.branch_directory(rows[0]), source)
         with patch.object(sessions, "claude") as agent:
@@ -463,6 +526,10 @@ class GitTests(GitFixture):
         for key in ("repo", "worktree"):
             self.assertNotIn(outer, Path(link[key]).parents)
         self.write_session(link["child"])
+        fields = dict(sessions.preview_fields(self.rows(parent)[1]))
+        self.assertEqual(fields["Git branch"], "sessions/to-mlir")
+        self.assertEqual(fields["Merge into"], link["target"])
+        self.assertEqual(fields["Merge folder"], link["repo"])
         (Path(link["worktree"]) / "readme").write_text("updated\n")
         sessions.git(link["worktree"], "commit", "-qam", "export MLIR")
         with patch.object(sessions, "claude", self.agent):
