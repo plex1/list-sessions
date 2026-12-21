@@ -26,10 +26,9 @@ t toggles the branch tree. In the tree, ← jumps to the parent and → to the f
 f forks a conversation in place, b branches into a Git worktree, s splits a
 tracked subtree into a worktree, and m merges into the immediate parent.
 These actions start Claude Code agents. Branches can have branches of their own.
-Press Enter to pick a session -- the resume command is printed to stdout, so:
-    eval "$(list-sessions -i)"     # browse, hit Enter, drop straight into the session
-Combine with --all to browse every project at once (rows are tagged by project,
-and the printed command cd's into the right directory before resuming).
+Press Enter to resume directly in the session's launch directory.
+Press p to print a resume command for an existing session.
+Combine with --all to browse every project at once.
 
 Note: the recap is a cheap, deterministic "where you left off" (timestamps + last
 prompt). It is NOT Claude Code's AI-generated resume recap -- that one is produced
@@ -426,7 +425,6 @@ def setup_commands(link):
 
 
 def claude(cwd, *args, batch=False):
-    # Keep command substitution's stdout exclusively for a selected resume command.
     env = dict(os.environ, CLAUDE_CONFIG_DIR=str(ROOT.parent), GIT_MERGE_AUTOEDIT="no")
     proc = subprocess.run(["claude", *args], cwd=cwd, env=env,
                           stdin=subprocess.DEVNULL if batch else None)
@@ -567,8 +565,16 @@ def merge_session(row, plan):
 
 
 def session_action(action, row):
-    if action == "resume" and row.get("pending"):
-        launch_fork(row["link"])
+    if action == "resume":
+        if row.get("pending"):
+            launch_fork(row["link"])
+            return
+        cwd = row.get("cwd")
+        if not cwd and row["project"] == encode(os.getcwd()):
+            cwd = os.getcwd()
+        if not cwd or not Path(cwd).is_dir():
+            raise SessionError(f"Session directory unavailable: {cwd or 'unknown'}")
+        claude(cwd, "--resume", row["id"])
         return
     if action == "merge":
         if "link" not in row or row.get("pending"):
@@ -615,7 +621,7 @@ def session_action(action, row):
 
 @contextmanager
 def interactive_terminal():
-    """In eval "$(list-sessions -i)", route curses and agent output to the TTY."""
+    """When stdout is redirected, keep the UI on the terminal and reserve stdout for p."""
     if sys.stdout.isatty() or not sys.stderr.isatty():
         yield
         return
@@ -764,7 +770,10 @@ def run_interactive(metas):
                 attr = curses.A_BOLD if ln.startswith("▶") else curses.A_NORMAL
                 stdscr.addstr(detail_top + i, 0, (" " + ln)[: W - 1], attr)
 
-            stdscr.addstr(H - 1, 0, f" f fork  b branch  s subtree  m merge    {sel + 1}/{len(metas)}"[: W - 1])
+            actions = " f fork  b branch  s subtree  m merge"
+            if not m.get("pending"):
+                actions += "  p print command"
+            stdscr.addstr(H - 1, 0, f"{actions}    {sel + 1}/{len(metas)}"[: W - 1])
             stdscr.refresh()
 
             k = stdscr.getch()
@@ -791,6 +800,8 @@ def run_interactive(metas):
                 sel = len(metas) - 1
             elif k in (curses.KEY_ENTER, 10, 13):
                 return "resume", metas[sel]
+            elif k == ord("p") and not m.get("pending"):
+                return "print", m
             elif k in (ord("f"), ord("b"), ord("s"), ord("m")):
                 return dict(f="fork", b="branch", s="subtree", m="merge")[chr(k)], metas[sel]
 
@@ -857,7 +868,7 @@ def main(argv) -> int:
                 if not selected:
                     return 0
                 action, chosen = selected
-                if action != "resume" or chosen.get("pending"):
+                if action != "print":
                     session_action(action, chosen)
                     return 0
         except (EOFError, KeyboardInterrupt):

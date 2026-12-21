@@ -64,14 +64,12 @@ preview of the **last ~12 prompts** of the highlighted session below — so you
 get context, not just the last message.
 
 - `↑`/`↓` (or `j`/`k`) move · `PgUp`/`PgDn` · `g`/`G` top/bottom · `q` quit
-- `Enter` prints the resume command to stdout, so you can jump straight in:
+- `Enter` opens Claude Code directly in the selected session's launch directory.
+  When Claude exits, your shell is still in its original directory.
+- `p` prints a resume command for an existing session without launching Claude.
 
-```bash
-eval "$(list-sessions -i)"     # browse, hit Enter, drop into that session
-```
-
-Combine with `--all` to browse every project at once (rows are tagged with the
-launch dir, and the printed command `cd`s into the right directory first).
+Use `list-sessions -i --all` to browse every project. To return to a branch,
+press `t`, highlight the branch and press `Enter`. Claude opens in its worktree.
 
 ### Visual branch tree
 
@@ -105,8 +103,7 @@ in different directories.
 | `s` | Split a tracked directory into its own Git branch and worktree, then fork there. |
 | `m` | Merge the selected child into its immediate parent, including its Git changes when applicable. |
 
-These keys start Claude Code directly. Enter keeps its original behavior of
-printing a resume command. Use a recent, authenticated Claude Code CLI with
+These keys start Claude Code directly. Use a recent, authenticated Claude Code CLI with
 `--fork-session` and `--session-id`. Git actions also need a POSIX shell, Git
 with worktree support and, for `s`, `git subtree`. Agent calls use your Claude
 account. Work only in repositories you trust.
@@ -260,7 +257,7 @@ in a transcript is often some subdirectory. Only the *launch* dir names the
 project folder, and `claude --resume <id>` only searches the project folder for
 the directory you invoke it from. So the launch dir is recovered as the first
 `cwd` in the transcript whose encoding matches the project folder's name — that
-is the dir the printed resume command `cd`s to.
+is the directory the picker uses to resume the session.
 
 Set `CLAUDE_CONFIG_DIR` to point at a non-default Claude config location;
 otherwise it uses `~/.claude`.

@@ -45,6 +45,38 @@ class SessionFixture(unittest.TestCase):
 
 
 class SessionTests(SessionFixture):
+    def test_enter_resumes_in_launch_directory(self):
+        row = self.rows()[0]
+        original = Path.cwd()
+        with patch.object(sessions, "run_interactive", return_value=("resume", row)), \
+                patch.object(sessions, "claude") as agent, patch("builtins.print") as output:
+            self.assertEqual(sessions.main(["-i", "--all"]), 0)
+        agent.assert_called_once_with(str(self.repo), "--resume", row["id"])
+        output.assert_not_called()
+        self.assertEqual(Path.cwd(), original)
+
+    def test_print_command_does_not_launch_claude(self):
+        row = self.rows()[0]
+        with patch.object(sessions, "run_interactive", return_value=("print", row)), \
+                patch.object(sessions, "claude") as agent, patch("builtins.print") as output:
+            self.assertEqual(sessions.main(["-i"]), 0)
+        agent.assert_not_called()
+        self.assertEqual(shlex.split(output.call_args.args[0]),
+                         ["cd", str(self.repo), "&&", "claude", "--resume", row["id"]])
+
+    def test_enter_retries_pending_fork(self):
+        link = sessions.new_link(self.parent, "fork", "pending")
+        sessions.save_link(link)
+        with patch.object(sessions, "launch_fork") as launch:
+            sessions.session_action("resume", self.rows()[1])
+        launch.assert_called_once_with(link)
+
+    def test_missing_directory_does_not_launch_elsewhere(self):
+        row = dict(self.parent, cwd=str(self.repo / "missing"))
+        with patch.object(sessions, "claude") as agent, self.assertRaises(sessions.SessionError):
+            sessions.session_action("resume", row)
+        agent.assert_not_called()
+
     def test_tree_connectors_and_narrow_display(self):
         def fork(parent, name, timestamp):
             link = sessions.new_link(parent, "fork", name)
