@@ -4,6 +4,9 @@ Browse, fork and merge your [Claude Code](https://claude.com/claude-code)
 sessions from the terminal. The single-file Python CLI reads transcripts
 from `~/.claude/projects/` and lets Claude manage Git branches and subtrees.
 
+See [Development workflows](#development-workflows) for examples of parallel
+features, competing experiments, component development and side investigations.
+
 It shows the same AI-generated titles as the `claude --resume` picker, plus the
 launch directory, an "active span / idle time" recap, and your last few prompts
 per session — so you can actually find *that one session* you were working in.
@@ -150,6 +153,97 @@ After a successful setup, a pending row lets you retry the fork with Enter.
 Session links are local JSON files under `$CLAUDE_CONFIG_DIR/list-sessions/`
 (default `~/.claude/list-sessions/`). They contain IDs, paths and Git metadata.
 Only forks created through this picker have a recorded merge destination.
+
+## Development workflows
+
+Start with `list-sessions -i` and press `t` to see the tree. Select the
+session you want to branch **from**. When you're ready to bring the work
+back, select the **child** and press `m`. Each merge goes up one level.
+
+| I want to… | Key | Where the work happens |
+| --- | --- | --- |
+| [Build independent features](#parallel-feature-development) | `b` | One full checkout per feature |
+| [Compare alternative solutions](#competing-experiments) | `b` | Separate checkouts starting at the same commit |
+| [Work on one component](#component-development) | `s`, then `b` | A tracked directory becomes the root of its own checkout |
+| [Investigate a question](#side-investigations) | `f` | A separate conversation sharing the parent's files |
+
+### Parallel feature development
+
+Use the main session to agree on interfaces and decide how to test the
+combined changes. Give each branch a task that can be completed independently.
+
+```text
+● [main] RTLScout development
+├──● improve-search [branch]
+├──● lean-integration [branch]
+└──● benchmark-suite [branch]
+```
+
+1. Select the main session and press `b` to create `improve-search`. Ask
+   Claude to implement, test and commit the change in that worktree.
+2. Open another terminal, run `list-sessions -i` and select **main again**
+   for each sibling branch. Start each agent separately to work in parallel.
+3. Merge one child at a time with `m`. Review the combined changes with
+   Claude and run the integration tests before merging the next child.
+
+### Competing experiments
+
+Use sibling branches when you want to keep just one implementation.
+
+```text
+● [main] Reduce circuit area
+├──● rewrite-first [branch]
+└──● balance-first [branch]
+```
+
+1. In the main session, record the baseline, benchmark command and acceptance
+   criteria. For example, minimize area while meeting a fixed timing target.
+2. Press `b` on main for each approach. Check that both setup previews show
+   the same starting commit. Give both agents the same inputs and constraints.
+3. Ask each agent to report area, timing and test results in its final reply.
+   Compare the reports before pressing `m` on the winner. Leave the other
+   branch unmerged so you can revisit it later.
+
+### Component development
+
+Use a subtree when a component can be built or tested on its own. If a task
+needs files elsewhere in the repository, use a full branch with `b`.
+
+```text
+● [main] RTLScout
+├──● evaluator [subtree src/evaluator]
+│  ├──● yosys-support [branch]
+│  └──● openroad-support [branch]
+└──● documentation [branch]
+```
+
+1. Press `s` on main, name the session `evaluator` and enter `src/evaluator`
+   as the tracked directory. Its contents become the new worktree root.
+2. Select **evaluator** and press `b` for each tool integration. Both children
+   inherit the evaluator conversation and a reference to the main session.
+3. Press `m` on each child to integrate its commits into `evaluator`. Test
+   both tools together there. Then press `m` on `evaluator` to bring the
+   result back under `src/evaluator` and run the full repository tests.
+
+### Side investigations
+
+Use a conversation fork for a focused question that needs no file changes.
+
+```text
+● [main] Implement a new algorithm
+├──● investigate-paper [fork]
+├──● review-correctness [fork]
+└──● investigate-performance [fork]
+```
+
+1. Select main and press `f`. Give the fork a narrow, read-only task, such as
+   “Check the algorithm's assumptions against the implementation. List any
+   counterexamples and the relevant files. Leave the files unchanged.”
+2. Press `m` on the fork to bring its findings into the parent conversation.
+   If you want to try a fix, select main and create a branch with `b`.
+
+**Forks share files.** Any edits are visible in the parent checkout
+immediately, even if you never merge the conversation.
 
 ## How it works
 
