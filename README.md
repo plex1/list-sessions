@@ -109,16 +109,36 @@ These keys start Claude Code directly. Use a recent, authenticated Claude Code C
 with worktree support and, for `s`, `git subtree`. Agent calls use your Claude
 account. Work only in repositories you trust.
 
+#### Choose the repository first
+
+Press `b` or `s` to choose the Git repository **before naming the branch**.
+The highlighted session stays the conversation parent. The repository you
+choose determines which files and Git history the agent works with.
+
+```text
+Git repository: /work/rtlscout
+  1  . (current repository)
+  2  deps/spire-hdl (submodule)
+Repository number or path [1], q cancels:
+```
+
+Press Enter to keep the session's current repository, or enter `2` or
+`deps/spire-hdl` to work on the submodule alone. The picker also lists
+nested submodules. It leaves uninitialized submodules untouched. If you
+choose the current repository, a session launched in a subdirectory opens
+in the same relative location in the new worktree.
+
 #### Example
 
-1. In a clean repository, select your current session and press `s`. Enter
-   `parser` as the name and `src/parser` as the repository-relative directory.
+1. In a clean repository, select your current session and press `s`. Press Enter
+   to keep the repository. Enter `parser` as the name and `src/parser` as the
+   repository-relative directory.
    Review the commands and confirm with `y`.
 2. Claude opens a fork on `sessions/parser`. The worktree root contains the
    contents of `src/parser`. Ask Claude to make, test and commit the change.
 3. To try a variation, run the picker again, highlight `parser` and press `b`.
-   Name it `fast-path`. Its context includes the parser conversation and the
-   original main session ID and transcript path.
+   Accept the current repository and name the branch `fast-path`. Its context
+   includes the parser conversation and the main session ID and transcript path.
 4. Select `fast-path` and press `m` to merge into `parser`. Then select
    `parser` and press `m` to integrate the result under `src/parser` in the
    original checkout. Review conflicts with Claude before accepting a resolution.
@@ -130,10 +150,11 @@ your session started in a workspace above the repository you want to edit,
 use the existing conversation as the parent.
 
 1. Run `list-sessions -ai`, select the workspace session and press `b`.
-2. Name the branch, for example `to-mlir`. If the launch directory is outside
-   Git, the picker asks for the repository underneath it. Press Enter to
-   accept the suggested path or type a path such as `rtlscout/deps/spire-hdl`.
-3. Check the source commit and worktree locations, then confirm with `y`.
+2. If the launch directory is outside Git, the picker lists recently visited
+   repositories under it. Choose a number or type a workspace-relative path
+   such as `rtlscout/deps/spire-hdl`. Enter accepts the first entry when shown.
+3. Name the branch `to-mlir`, check the source commit and worktree locations,
+   then confirm with `y`.
    The agent creates the worktrees and opens the fork on `sessions/to-mlir`.
 
 When the source has a **detached HEAD**, the agent also creates a named
@@ -252,8 +273,9 @@ needs files elsewhere in the repository, use a full branch with `b`.
 └──● documentation [branch]
 ```
 
-1. Press `s` on main, name the session `evaluator` and enter `src/evaluator`
-   as the tracked directory. Its contents become the new worktree root.
+1. Press `s` on main, accept the repository and name the session `evaluator`.
+   Enter `src/evaluator` as the tracked directory. Its contents become the
+   new worktree root.
 2. Select **evaluator** and press `b` for each tool integration. Both children
    inherit the evaluator conversation and a reference to the main session.
 3. Press `m` on each child to integrate its commits into `evaluator`. Test

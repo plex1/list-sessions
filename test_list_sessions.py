@@ -275,7 +275,7 @@ class GitTests(SessionFixture):
         self.write_session(link["child"])
         return link
 
-    def test_workspace_session_branches_from_detached_submodule(self):
+    def detached_submodule(self):
         workspace = self.repo.parent / "workspace"
         outer = workspace / "outer"
         outer.mkdir(parents=True)
@@ -289,12 +289,61 @@ class GitTests(SessionFixture):
         sessions.git(source, "config", "user.name", "Tests")
         sessions.git(source, "config", "user.email", "tests@example.com")
         sessions.git(source, "config", "commit.gpgsign", "false")
+        return outer, source
+
+    def test_repository_before_name_and_default_preserves_launch_directory(self):
+        cwd = self.repo / "src"
+        row = dict(self.parent, cwd=str(cwd), project=sessions.encode(cwd))
+        self.write_session(row)
+        with patch("builtins.input", side_effect=["", "feature", "y"]) as prompts, \
+                patch.object(sessions, "claude", self.agent), patch.object(sessions, "launch_fork") as launch:
+            sessions.session_action("branch", row)
+        self.assertIn("Repository", prompts.call_args_list[0].args[0])
+        self.assertIn("branch name", prompts.call_args_list[1].args[0])
+        link = launch.call_args.args[0]
+        self.assertEqual(link["repo"], str(self.repo))
+        self.assertEqual(Path(link["child"]["cwd"]), Path(link["worktree"]) / "src")
+
+    def test_choose_submodule_from_repository_session(self):
+        outer, source = self.detached_submodule()
+        row = dict(self.parent, cwd=str(outer), project=sessions.encode(outer),
+                   link=dict(branch=sessions.git(outer, "branch", "--show-current"),
+                             worktree=str(outer), main=self.parent))
+        self.write_session(row)
+        for choice, expected in [("", outer), ("1", outer), ("2", source), ("deps/lib", source)]:
+            with self.subTest(choice=choice), patch("builtins.input", return_value=choice):
+                self.assertEqual(sessions.branch_directory(row), expected)
+        with patch("builtins.input", side_effect=["2", "logic", "src/lib", "y"]), \
+                patch.object(sessions, "claude", self.agent), patch.object(sessions, "launch_fork") as launch:
+            sessions.session_action("subtree", row)
+        link = launch.call_args.args[0]
+        self.assertEqual(link["parent"]["cwd"], str(outer))
+        self.assertEqual(link["detached_source"], str(source))
+        self.assertTrue((Path(link["worktree"]) / "code").is_file())
+        self.assertEqual(sessions.git(outer, "status", "--porcelain"), "")
+
+    def test_repository_cancel_and_uninitialized_submodule(self):
+        outer, _ = self.detached_submodule()
+        sessions.git(outer, "submodule", "deinit", "--", "deps/lib")
+        row = dict(self.parent, cwd=str(outer), project=sessions.encode(outer))
+        with patch("builtins.input", return_value="q") as prompt:
+            sessions.session_action("branch", row)
+        prompt.assert_called_once()
+        with patch("builtins.input", return_value="2") as prompt, self.assertRaisesRegex(
+                sessions.SessionError, "not initialized"):
+            sessions.session_action("branch", row)
+        prompt.assert_called_once()
+        self.assertFalse(sessions.state_dir().exists())
+
+    def test_workspace_session_branches_from_detached_submodule(self):
+        outer, source = self.detached_submodule()
+        workspace = outer.parent
         head = sessions.git(source, "rev-parse", "HEAD")
         parent = dict(self.parent, cwd=str(workspace), project=sessions.encode(workspace),
                       cwds=[str(workspace), str(source)])
         self.write_session(parent)
 
-        with patch("builtins.input", side_effect=["to-mlir", "", "y"]), \
+        with patch("builtins.input", side_effect=["", "to-mlir", "y"]), \
                 patch.object(sessions, "claude", self.agent), patch.object(sessions, "launch_fork") as launch:
             sessions.session_action("branch", parent)
         link = launch.call_args.args[0]

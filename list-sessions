@@ -28,6 +28,8 @@ f forks a conversation in place, b branches into a Git worktree, s splits a
 tracked subtree into a worktree, and m asks the child for a handover before
 the parent reviews and merges the work.
 These actions start Claude Code agents. Branches can have branches of their own.
+For b and s, choose a repository or submodule before entering the name.
+Enter keeps the selected session's current repository.
 For a detached HEAD, the agent creates a separate worktree to receive merges.
 Press Enter to resume directly in the session's launch directory.
 Press p to print a resume command for an existing session.
@@ -371,27 +373,72 @@ def clean_head(repo, branch, *, allow_detached=False):
     return git(repo, "rev-parse", "--verify", "HEAD")
 
 
+def submodules(repo):
+    """Read tracked gitlinks without initializing or fetching submodules."""
+    for entry in git(repo, "ls-files", "--stage", "-z").split("\0"):
+        if not entry.startswith("160000 "):
+            continue
+        metadata, path = entry.split("\t", 1)
+        if not metadata.endswith(" 0"):
+            continue  # Unmerged index entry.
+        directory = repo / path
+        ready = directory.resolve() == directory and (directory / ".git").exists()
+        yield directory, ready
+        if ready:
+            yield from submodules(directory)
+
+
 def branch_directory(row):
-    """A workspace session may have visited several nested repositories."""
+    """Choose the Git source independently of the conversation's parent."""
     cwd = Path(row["cwd"]).resolve()
     try:
-        git(cwd, "rev-parse", "--show-toplevel")
-        return cwd
+        repo = Path(git(cwd, "rev-parse", "--show-toplevel")).resolve()
     except SessionError:
-        pass
-    # Suggest a nested checkout without running Git in every transcript directory.
-    default = ""
-    for path in [Path.cwd(), *map(Path, reversed(row.get("cwds", [])))]:
-        if cwd in path.parents and (path / ".git").exists():
-            default = str(path.relative_to(cwd))
-            break
-    hint = f" [{default}]" if default else ""
-    choice = input(f"Git repository under {cwd}{hint}: ").strip() or default
-    if not choice:
+        repo = None
+
+    if repo:
+        print(f"Git repository: {repo}")
+        choices = [(repo, True), *submodules(repo)]
+        for number, (directory, ready) in enumerate(choices, start=1):
+            label = "current repository" if directory == repo else "submodule"
+            if not ready:
+                label += ", not initialized"
+            print(f"  {number}  {directory.relative_to(repo)} ({label})")
+    else:
+        # Offer recently visited checkouts without scanning the whole workspace.
+        print(f"Git repository under {cwd} (or enter a relative path)")
+        paths = [Path.cwd(), *map(Path, reversed(row.get("cwds", [])))]
+        choices = [(path, True) for path in dict.fromkeys(paths)
+                   if cwd in path.parents and (path / ".git").exists()]
+        for number, (directory, _) in enumerate(choices, start=1):
+            print(f"  {number}  {directory.relative_to(cwd)}")
+
+    default = "1" if choices else ""
+    hint = " [1]" if choices else ""
+    choice = input(f"Repository number or path{hint}, q cancels: ").strip() or default
+    if not choice or choice == "q":
         return None
-    directory = (cwd / choice).resolve()
-    if cwd not in directory.parents or not (directory / ".git").exists():
-        raise SessionError(f"Select a Git repository root under {cwd}.")
+    if choice.isdecimal():
+        index = int(choice) - 1
+        if not 0 <= index < len(choices):
+            raise SessionError("Choose a listed repository number or enter a path.")
+        directory = choices[index][0]
+    else:
+        directory = (repo or cwd) / choice
+
+    if repo:
+        if directory == repo:
+            return cwd  # Preserve a launch subdirectory in the new worktree.
+        if (directory, False) in choices:
+            raise SessionError("That submodule is not initialized. No worktree created.")
+        if (directory, True) not in choices:
+            raise SessionError("Choose the current repository or a listed submodule.")
+    else:
+        directory = directory.resolve()
+        if cwd not in directory.parents or not (directory / ".git").exists():
+            raise SessionError(f"Select a Git repository root under {cwd}.")
+    if Path(git(directory, "rev-parse", "--show-toplevel")).resolve() != directory:
+        raise SessionError("The selected directory is not a separate Git checkout.")
     return directory
 
 
@@ -424,7 +471,10 @@ def new_link(row, kind, name, prefix="", directory=None):
     directory = Path(directory or cwd).resolve()
     repo = Path(git(directory, "rev-parse", "--show-toplevel")).resolve()
     target = git(repo, "branch", "--show-current")
-    if row.get("link", {}).get("branch", target) != target:
+    # A linked session's branch belongs to its own worktree. A selected
+    # submodule can be on another branch or at a detached commit.
+    owner = row.get("link", {})
+    if owner.get("branch") and git(owner["worktree"], "branch", "--show-current") != owner["branch"]:
         raise SessionError("The selected session is on a different Git branch.")
     head = clean_head(repo, target, allow_detached=True)
     branch = "sessions/" + name
@@ -714,15 +764,15 @@ def session_action(action, row):
 
     if not row.get("cwd") or row.get("pending"):
         raise SessionError("Select a started session with a known launch directory.")
-    name = input(f"New {action} name (blank cancels): ").strip()
-    if not name:
-        return
     prefix = ""
     directory = None
     if action in ("branch", "subtree"):
         directory = branch_directory(row)
         if directory is None:
             return
+    name = input(f"New {action} name (blank cancels): ").strip()
+    if not name:
+        return
     if action == "subtree":
         repo = git(directory, "rev-parse", "--show-toplevel")
         prefix = input(f"Tracked directory relative to {repo} (blank cancels): ").strip()
