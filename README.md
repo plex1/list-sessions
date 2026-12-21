@@ -186,8 +186,8 @@ Git state       Detached HEAD (submodule)
 ```
 
 Highlight a branch or subtree to check where `m` will send the handover
-and merge the commits. A detached submodule uses an integration worktree,
-so the **merge folder** can differ from the parent agent's launch directory.
+and merge the commits. If you chose a separate integration worktree,
+the **merge folder** can differ from the parent agent's launch directory.
 
 ```text
 Session        [Codex] to-mlir [branch]
@@ -293,17 +293,29 @@ use the existing conversation as the parent.
 2. If the launch directory is outside Git, the picker lists recently visited
    repositories under it. Choose a number or type a workspace-relative path
    such as `rtlscout/deps/spire-hdl`. Enter accepts the first entry when shown.
-3. Name the branch `to-mlir`, check the source commit and worktree locations,
-   then confirm with `y`.
-   The agent creates the worktrees and opens the fork on `sessions/to-mlir`.
+3. Name the child branch `to-mlir`. If Git is on a named branch, that
+   branch receives merges. For a **detached HEAD**, choose the destination
+   as described below. This choice applies to both `b` and `s`.
+4. Check the source commit, merge folder and worktree locations, then confirm
+   with `y`. The agent sets up the worktree and opens `sessions/to-mlir`.
 
-When the source has a **detached HEAD**, the agent also creates a named
-integration branch under `session-bases/` with its own worktree. Pressing
-`m` merges there and resumes the parent conversation. Later branches from
-the same parent session and detached commit reuse that integration worktree,
-including any changes already merged. Submodule worktrees go outside the
-enclosing repository. The original checkout stays detached and the enclosing
-repository's submodule pointer stays unchanged.
+#### Choose where to merge from a detached HEAD
+
+| At the integration prompt | What happens after confirmation |
+| --- | --- |
+| Enter or `y` | Create a new local branch at the current commit in the **original checkout**. Press Enter again for `sessions/main` or enter a different unused name. |
+| `s` | Keep the checkout detached. Create or reuse a separate `.base-…` worktree on a `session-bases/…` branch for this parent session and commit. |
+| `q` | Cancel without changing Git or starting an agent. |
+
+With the default, `git switch -c` creates the integration branch at the
+same commit. Pressing `m` later merges the child's commits directly into
+that checkout. For a submodule, the enclosing repository can then show a
+modified submodule. The picker leaves that pointer unstaged. A subtree
+split with `--rejoin` can advance the integration branch during setup.
+
+The child still gets its own worktree outside the enclosing repository.
+Existing sessions keep their saved merge destinations. Check **Merge into**
+and **Merge folder** before pressing `m`.
 
 #### What the agents do
 
@@ -392,8 +404,9 @@ Use `b` when you need a separate checkout.
    Claude development session, or press `u` to include sessions from parent
    directories that visited this checkout. Use `-ai` to search all projects.
 2. Press `a` until the footer shows `child [Codex]`, then `b`. Choose
-   `spire-hdl` as the repository, name the branch `to-mlir`, confirm the
-   plan and review the handover. Approve sharing to create the worktree
+   `spire-hdl` as the repository and name the branch `to-mlir`. If detached,
+   press Enter twice to receive merges on `sessions/main` in `spire-hdl`.
+   Confirm the plan and review the handover. Approve sharing to create the worktree
    and open Codex there. Ask Codex to implement, test and commit the translator.
 3. Return to the picker and open the tree with `t`. Highlight `to-mlir`, press `a` for
    Claude, then `f`. Name the fork `architecture-review` and approve the
@@ -404,8 +417,7 @@ Use `b` when you need a separate checkout.
    any changes in `to-mlir`.
 5. Select `to-mlir` and press `m`. Review the proposed Git merge and the
    Codex handover. Claude resumes the original parent to integrate and test
-   the work. For a detached submodule, check the separate integration
-   worktree described above.
+   the work in the displayed merge folder.
 
 ### Parallel feature development
 

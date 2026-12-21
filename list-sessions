@@ -32,7 +32,8 @@ For b and s, choose a repository or submodule before entering the name.
 By default -i shows local sessions and their linked families. Inside Git,
 press u to include or hide sessions launched in parent directories that
 visited this checkout. For those sessions, branching defaults to this repo.
-For a detached HEAD, the agent creates a separate worktree to receive merges.
+For detached HEAD, press Enter to create a local integration branch in the
+original checkout (default sessions/main), s for a separate worktree or q to cancel.
 Inside Herdr the picker stays open. Enter focuses a matching session or
 opens a new tab. Status refreshes automatically, or press r to refresh.
 Elsewhere Enter resumes directly in the session's launch directory.
@@ -687,7 +688,46 @@ def worktree_directory(repo):
     return outer.parent / (name + ".sessions")
 
 
-def new_link(row, kind, name, prefix="", directory=None):
+def branch_conflict(repo, name, planned=()):
+    """Git cannot store both 'x' and 'x/y' as local branches."""
+    existing = git(repo, "for-each-ref", "--format=%(refname:strip=2)", "refs/heads").splitlines()
+    return next((ref for ref in [*planned, *existing]
+                 if name == ref or name.startswith(ref + "/") or ref.startswith(name + "/")), None)
+
+
+def choose_integration(repo, head, child_branch):
+    """Return a new local branch, an empty string for isolation, or None to cancel."""
+    print(f"Detached HEAD at {head[:12]} in {repo}")
+    print("Where should the parent agent merge this work?")
+    print("  y  Original checkout on a new local branch (default)")
+    print("  s  Separate integration worktree, leaving this checkout detached")
+    print("  q  Cancel")
+    while True:
+        choice = input("Create an integration branch here? [Y/s/q] ").strip().lower()
+        if choice == "q":
+            return None
+        if choice == "s":
+            return ""
+        if choice not in ("", "y", "yes"):
+            continue
+        name = input("Integration branch [sessions/main] (q cancels): ").strip() or "sessions/main"
+        if name == "q":
+            return None
+        try:
+            valid = git(repo, "check-ref-format", "--branch", name) == name
+        except SessionError:
+            valid = False
+        if not valid:
+            print("Choose a valid local branch name.")
+            continue
+        conflict = branch_conflict(repo, name, [child_branch])
+        if conflict:
+            print(f"Integration branch {name} conflicts with {conflict}. Choose another name or s.")
+            continue
+        return name
+
+
+def new_link(row, kind, name, prefix="", directory=None, *, choose_target=None):
     cwd = row.get("cwd")
     if not cwd or not Path(cwd).is_dir() or encode(cwd) != row["project"]:
         raise SessionError("Cannot verify the session launch directory.")
@@ -715,13 +755,19 @@ def new_link(row, kind, name, prefix="", directory=None):
     worktree = worktree_directory(repo) / name
     if worktree.parent.is_symlink() or os.path.lexists(worktree):
         raise SessionError(f"Worktree path unavailable: {worktree}")
-    if git(repo, "branch", "--list", branch):
-        raise SessionError(f"Branch already exists: {branch}")
+    conflict = branch_conflict(repo, branch)
+    if conflict:
+        raise SessionError(f"Branch {branch} conflicts with existing branch {conflict}.")
     subdir = directory.relative_to(repo)
     merge_repo = repo
+    if not target and choose_target:
+        target = choose_target(repo, head, branch)
+        if target is None:
+            return None
+        if target:
+            link["attach_here"] = True
     if not target:
-        # A detached checkout cannot safely receive merges. Give this session
-        # a named integration branch shared by children of the same snapshot.
+        # Isolated children of the same detached snapshot share an integration worktree.
         session = parent["id"] if owner(parent) == "codex" else short_id(parent)
         key = f'{session}-{head[:12]}'
         target = "session-bases/" + key
@@ -760,7 +806,9 @@ def setup_commands(link):
     branch, dest = link["branch"], link["worktree"]
     commands = []
     git_cmd = ["git"]
-    if link.get("create_base"):
+    if link.get("attach_here"):
+        commands.append(["git", "switch", "-c", link["target"], link["head"]])
+    elif link.get("create_base"):
         commands.append(["git", "worktree", "add", "-b", link["target"],
                          link["repo"], link["source_head"]])
         git_cmd = ["git", "-C", link["repo"]]
@@ -909,8 +957,9 @@ def setup_worktree(link):
     repo = link["repo"]
     creating = link.get("create_base", False)
     start = link["detached_source"] if creating else repo
-    branch = "" if creating else link["target"]
-    if clean_head(start, branch, allow_detached=creating) != link["head"]:
+    detached = creating or link.get("attach_here", False)
+    branch = "" if detached else link["target"]
+    if clean_head(start, branch, allow_detached=detached) != link["head"]:
         raise SessionError("Parent HEAD changed. Start again.")
     commands = [shlex.join(args) for args in setup_commands(link)]
     with tempfile.TemporaryDirectory(prefix="list-sessions-") as tmp:
@@ -930,7 +979,8 @@ def setup_worktree(link):
             # displayed helper, never a command taken from the model's response.
             _, decision = codex_turn(start, (
                 "Review this user-confirmed local Git worktree setup. It must only create "
-                "the listed branches and worktrees, with an optional subtree split and rejoin. "
+                "the listed branches and worktrees, optionally switching a detached checkout "
+                "to a new branch at the same commit, or splitting and rejoining a subtree. "
                 "Do not run any commands. Reply with exactly APPROVE if safe, otherwise STOP.\n"
                 + "\n".join(commands)), temporary=True)
             if decision.strip() != "APPROVE":
@@ -948,7 +998,9 @@ def setup_worktree(link):
     if not Path(link["worktree"]).is_dir():
         raise SessionError("The setup agent did not create the worktree. Check its output above.")
     base = clean_head(link["worktree"], link["branch"])
-    clean_head(repo, link["target"])
+    target_head = clean_head(repo, link["target"])
+    if link.get("attach_here") and link["kind"] == "branch" and target_head != link["head"]:
+        raise SessionError("The new integration branch moved during setup.")
     if creating and clean_head(start, "", allow_detached=True) != link["source_head"]:
         raise SessionError("The detached source changed during setup.")
     original = link["head"] + (":" + link["prefix"] if link["prefix"] else "^{tree}")
@@ -1346,7 +1398,9 @@ def merge_session(row, plan, worker=None):
                  'finish the merge commit and run relevant tests. Never push, reset or delete branches. ')
         if link.get("detached_source"):
             task += (f'Only modify the integration worktree {link["repo"]}. Leave the original '
-                     f'detached checkout {link["detached_source"]} and its superproject untouched. ')
+                     f'checkout {link["detached_source"]} and its superproject untouched. ')
+        elif link.get("attach_here"):
+            task += "Merge in the original checkout. Do not stage or commit any enclosing submodule pointer. "
     else:
         task += "Conversation only. Do not change files or run a Git merge. "
     # Avoid exposing transcript text in ps or exceeding the OS argument length.
@@ -1408,6 +1462,7 @@ def session_action(action, row, worker=None):
         if cross_agent(link):
             print("You will review the handover before sharing it across agents.")
         if plan.command:
+            print(f'Merge folder: {link["repo"]}')
             print(f'Target branch: {link["target"]} at {plan.target_head[:12]}\n{plan.command}')
         else:
             print("Conversation only" + (" (Git already up to date)." if plan.tip else "."))
@@ -1432,7 +1487,9 @@ def session_action(action, row, worker=None):
         prefix = input(f"Tracked directory relative to {repo} (blank cancels): ").strip()
         if not prefix:
             return
-    link = new_link(row, action, name, prefix, directory)
+    link = new_link(row, action, name, prefix, directory, choose_target=choose_integration)
+    if link is None:
+        return
     destination = AGENTS[owner(link["child"])]
     if action == "independent":
         print(f'Start an independent {destination} session in {link["child"]["cwd"]}.')
@@ -1444,7 +1501,11 @@ def session_action(action, row, worker=None):
         if cross_agent(link):
             print("You will review the handover before sharing it across agents.")
     if action in WORKTREE_KINDS:
-        if link.get("detached_source"):
+        if link.get("attach_here"):
+            print(f'Create {link["target"]} at the current commit. Future merges update the original checkout.')
+            if git(link["repo"], "rev-parse", "--show-superproject-working-tree"):
+                print("Advancing this branch will show a modified submodule in the enclosing repository.")
+        elif link.get("detached_source"):
             operation = "Create" if link.get("create_base") else "Reuse"
             print(f'Leave detached checkout {link["detached_source"]} at {link["source_head"][:12]}.')
             print(f'{operation} a separate integration worktree for merges.')

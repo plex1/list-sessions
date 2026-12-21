@@ -506,7 +506,7 @@ class GitTests(GitFixture):
         for choice, expected in [("", outer), ("1", outer), ("2", source), ("deps/lib", source)]:
             with self.subTest(choice=choice), patch("builtins.input", return_value=choice):
                 self.assertEqual(sessions.branch_directory(row), expected)
-        with patch("builtins.input", side_effect=["2", "logic", "src/lib", "y"]), \
+        with patch("builtins.input", side_effect=["2", "logic", "src/lib", "s", "y"]), \
                 patch.object(sessions, "claude", self.agent), patch.object(sessions, "launch_fork") as launch:
             sessions.session_action("subtree", row)
         link = launch.call_args.args[0]
@@ -536,7 +536,7 @@ class GitTests(GitFixture):
                       cwds=[str(workspace), str(source)])
         self.write_session(parent)
 
-        with patch("builtins.input", side_effect=["", "to-mlir", "y"]), \
+        with patch("builtins.input", side_effect=["", "to-mlir", "s", "y"]), \
                 patch.object(sessions, "claude", self.agent), patch.object(sessions, "launch_fork") as launch:
             sessions.session_action("branch", parent)
         link = launch.call_args.args[0]
@@ -569,6 +569,76 @@ class GitTests(GitFixture):
             sessions.setup_worktree(sibling)
         self.assertEqual((Path(sibling["worktree"]) / "readme").read_text(), "updated\n")
 
+    def test_default_detached_merge_updates_original_submodule(self):
+        outer, source = self.detached_submodule()
+        parent = self.session_visiting(source)
+        head = sessions.git(source, "rev-parse", "HEAD")
+        with patch("builtins.input", side_effect=["", "read_fix", "", "", "y"]), \
+                patch.object(sessions, "claude", self.agent), patch.object(sessions, "launch_fork") as launch:
+            sessions.session_action("branch", parent)
+        link = launch.call_args.args[0]
+        self.assertEqual(link["target"], "sessions/main")
+        self.assertEqual(link["repo"], str(source))
+        self.assertNotIn("detached_source", link)
+        self.assertEqual(sessions.git(source, "branch", "--show-current"), "sessions/main")
+        self.assertEqual(sessions.git(source, "rev-parse", "HEAD"), head)
+        self.assertEqual(sessions.git(outer, "status", "--porcelain"), "")
+        checkout = Path(link["worktree"])
+        self.assertFalse(list(checkout.parent.glob(".base-*")))
+        self.write_session(link["child"])
+        row = self.rows(parent)[1]
+        self.assertEqual(dict(sessions.preview_fields(row))["Merge folder"], str(source))
+        (checkout / "readme").write_text("change\n")
+        sessions.git(checkout, "commit", "-qam", "fix")
+        with patch.object(sessions, "claude", self.agent):
+            sessions.merge_session(row, sessions.merge_plan(link))
+        self.assertEqual((source / "readme").read_text(), "change\n")
+        self.assertEqual(sessions.git(outer, "diff", "--name-only"), "deps/lib")
+        self.assertEqual(sessions.git(outer, "diff", "--cached", "--name-only"), "")
+
+    def test_detached_custom_target_for_subtree(self):
+        sessions.git(self.repo, "checkout", "--detach")
+        with patch("builtins.input", side_effect=["", "library", "src/lib", "y", "dev/local", "y"]), \
+                patch.object(sessions, "claude", self.agent), patch.object(sessions, "launch_fork") as launch:
+            sessions.session_action("subtree", self.parent)
+        link = launch.call_args.args[0]
+        self.assertEqual(sessions.git(self.repo, "branch", "--show-current"), "dev/local")
+        self.assertEqual(link["repo"], str(self.repo))
+        self.write_session(link["child"])
+        (Path(link["worktree"]) / "code").write_text("updated\n")
+        sessions.git(link["worktree"], "commit", "-qam", "change library")
+        with patch.object(sessions, "claude", self.agent):
+            sessions.merge_session(self.rows()[1], sessions.merge_plan(link))
+        self.assertEqual((self.repo / "src/lib/code").read_text(), "updated\n")
+
+    def test_detached_no_changes_before_confirmation(self):
+        sessions.git(self.repo, "checkout", "--detach")
+        head = sessions.git(self.repo, "rev-parse", "HEAD")
+        for answers in (["q"], ["y", "q"], ["", "", "n"], ["y", "main", "q"],
+                        ["y", "sessions/feature", "q"], ["y", "invalid..ref", "q"]):
+            with self.subTest(answers=answers), patch("builtins.input", side_effect=["", "feature", *answers]), \
+                    patch.object(sessions, "claude") as agent:
+                sessions.session_action("branch", self.parent)
+                agent.assert_not_called()
+                self.assertEqual(sessions.git(self.repo, "branch", "--show-current"), "")
+                self.assertEqual(sessions.git(self.repo, "rev-parse", "HEAD"), head)
+                self.assertEqual(sessions.git(self.repo, "branch", "--list", "sessions/*"), "")
+                self.assertFalse(sessions.state_dir().exists())
+
+    def test_existing_isolated_target_survives_later_in_place_setup(self):
+        sessions.git(self.repo, "checkout", "--detach")
+        old = self.create(self.parent, "branch", "old")
+        with patch("builtins.input", side_effect=["", "another", "y", "", "y"]), \
+                patch.object(sessions, "claude", self.agent), patch.object(sessions, "launch_fork"):
+            sessions.session_action("branch", self.parent)
+        saved = sessions.load_links()[old["child"]["id"]]
+        self.assertEqual(saved["repo"], old["repo"])
+        self.assertEqual(saved["target"], old["target"])
+        (Path(old["worktree"]) / "readme").write_text("isolated\n")
+        sessions.git(old["worktree"], "commit", "-qam", "isolated")
+        plan = sessions.merge_plan(saved)
+        self.assertEqual(shlex.split(plan.command)[2], old["repo"])
+
     def test_detached_subtree_rejoins_only_in_integration_worktree(self):
         sessions.git(self.repo, "checkout", "--detach")
         head = sessions.git(self.repo, "rev-parse", "HEAD")
@@ -581,10 +651,13 @@ class GitTests(GitFixture):
     def test_detached_source_changed_before_confirmation(self):
         sessions.git(self.repo, "checkout", "--detach")
         link = sessions.new_link(self.parent, "branch", "feature")
+        with patch("builtins.input", side_effect=["", ""]):
+            local = sessions.new_link(self.parent, "branch", "feature", choose_target=sessions.choose_integration)
         sessions.git(self.repo, "checkout", "main")
-        with patch.object(sessions, "claude") as agent, self.assertRaises(sessions.SessionError):
-            sessions.setup_worktree(link)
-        agent.assert_not_called()
+        for choice in (link, local):
+            with patch.object(sessions, "claude") as agent, self.assertRaises(sessions.SessionError):
+                sessions.setup_worktree(choice)
+            agent.assert_not_called()
 
     def test_nested_branch_from_subtree(self):
         outer = self.create(self.parent, "subtree", "library", "src/lib")

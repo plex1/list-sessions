@@ -248,6 +248,22 @@ class MixedGitTests(base.GitFixture):
         available.start()
         self.addCleanup(available.stop)
 
+    def test_codex_approves_in_place_switch_before_the_helper_runs(self):
+        sessions.git(self.repo, "checkout", "--detach")
+        parent = write_codex(self.repo)
+        with patch("builtins.input", side_effect=["y", ""]):
+            link = sessions.new_link(parent, "branch", "implementation", choose_target=sessions.choose_integration)
+        with patch.object(sessions, "codex_turn", return_value=("temporary", "STOP")), \
+                self.assertRaisesRegex(sessions.SessionError, "did not approve"):
+            sessions.setup_worktree(link)
+        self.assertEqual(sessions.git(self.repo, "branch", "--show-current"), "")
+        self.assertFalse(Path(link["worktree"]).exists())
+        with patch.object(sessions, "codex_turn", return_value=("temporary", "APPROVE")) as reviewer:
+            sessions.setup_worktree(link)
+        self.assertIn("git switch -c sessions/main", reviewer.call_args.args[1])
+        self.assertEqual(sessions.git(self.repo, "branch", "--show-current"), "sessions/main")
+        self.assertEqual(sessions.git(link["worktree"], "branch", "--show-current"), "sessions/implementation")
+
     def test_nearby_codex_threads_have_separate_detached_targets(self):
         sessions.git(self.repo, "checkout", "-q", "--detach")
         prefix = "019ac156-0000-7000-8000-"
