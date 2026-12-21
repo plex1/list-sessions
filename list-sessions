@@ -1654,20 +1654,22 @@ def run_interactive(local_rows, load_ancestors=None, *, tabs=None, reload_rows=N
 
     def draw(stdscr):
         nonlocal local_rows
-        curses.curs_set(0)
+        try:
+            curses.curs_set(0)
+        except curses.error:
+            pass  # Some terminals cannot hide the cursor.
         if tabs:
             stdscr.timeout(1000)
         refresh_at = time.monotonic() + 3
         notice = ""
         try:
-            curses.use_default_colors()
-            curses.init_pair(1, curses.COLOR_BLACK, curses.COLOR_CYAN)
-            curses.init_pair(2, curses.COLOR_CYAN, -1)
-            sel_attr = curses.color_pair(1) | curses.A_BOLD
-            bar_attr = curses.color_pair(2) | curses.A_REVERSE
-        except curses.error:
+            curses.init_pair(1, curses.COLOR_BLACK, curses.COLOR_YELLOW)
+            curses.init_pair(2, curses.COLOR_BLACK, curses.COLOR_CYAN)
+            sel_attr = curses.color_pair(1)
+            bar_attr = curses.color_pair(2)
+        except (curses.error, ValueError):
             sel_attr = curses.A_REVERSE
-            bar_attr = curses.A_REVERSE
+            bar_attr = curses.A_BOLD
 
         metas = local_rows
         expanded = False
@@ -1771,7 +1773,8 @@ def run_interactive(local_rows, load_ancestors=None, *, tabs=None, reload_rows=N
                 row = status + (tree_row(item, W - 2 - len(status)) if tree else list_row(item, W - len(status)))
                 y = 1 + i * stride
                 attr = sel_attr if idx == sel else curses.A_NORMAL
-                stdscr.addstr(y, 0, fit_text(" " + row, W - 1, pad=True), attr)
+                marker = "▸" if idx == sel else " "
+                stdscr.addstr(y, 0, fit_text(marker + row, W - 1, pad=True), attr)
                 if stride == 2:
                     children = idx + 1 < len(metas) and metas[idx + 1]["depth"] > item["depth"]
                     directory = " " * len(status) + tree_directory(item, children, W - 2 - len(status))

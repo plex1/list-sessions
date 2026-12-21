@@ -158,6 +158,24 @@ class SessionTests(SessionFixture):
             self.assertEqual(sessions.run_interactive(rows), ("resume", rows[0]))
         self.assertTrue(any("└──● [Claude] child" in call.args[2] for call in screen.addstr.call_args_list))
 
+    def test_selection_is_distinct_from_both_bars(self):
+        import curses
+        from unittest.mock import Mock
+
+        rows = self.rows()
+        screen = Mock()
+        screen.getmaxyx.return_value = (24, 80)
+        screen.getch.side_effect = map(ord, "tdq")
+        with patch("sys.stdin.isatty", return_value=True), patch("sys.stdout.isatty", return_value=True), \
+                patch.object(curses, "wrapper", lambda draw: draw(screen)), patch.object(curses, "curs_set"), \
+                patch.object(curses, "init_pair") as init, patch.object(curses, "color_pair", side_effect=lambda n: n):
+            sessions.run_interactive(rows)
+        init.assert_any_call(1, curses.COLOR_BLACK, curses.COLOR_YELLOW)
+        init.assert_any_call(2, curses.COLOR_BLACK, curses.COLOR_CYAN)
+        drawn = {c.args[0]: c.args[2:] for c in screen.addstr.call_args_list}
+        self.assertTrue(drawn[1][0].startswith("▸"))
+        self.assertEqual([drawn[y][1] for y in range(4)], [2, 1, 1, 2])
+
     def test_parent_toggle_in_empty_picker_is_lazy_and_cached(self):
         import curses
         from unittest.mock import Mock
