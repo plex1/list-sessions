@@ -29,7 +29,8 @@ tracked subtree into a worktree, and m asks the child for a handover before
 the parent reviews and merges the work.
 These actions start Claude Code agents. Branches can have branches of their own.
 For b and s, choose a repository or submodule before entering the name.
-Enter keeps the selected session's current repository.
+Inside a Git checkout, -i also finds sessions launched in parent directories
+that visited this checkout. For those sessions, branching defaults to this repo.
 For a detached HEAD, the agent creates a separate worktree to receive merges.
 Press Enter to resume directly in the session's launch directory.
 Press p to print a resume command for an existing session.
@@ -103,11 +104,20 @@ def parse(jsonl: Path, keep_prompts: int = 0):
     dialogue = deque(maxlen=keep_prompts)
     n = 0
     try:
-        with jsonl.open(encoding="utf-8", errors="replace") as fh:
+        with jsonl.open("rb") as fh:
             for line in fh:
                 n += 1
+                # API traces duplicate messages, including their nested cwd fields.
+                # Only their top-level timestamp contributes to the picker.
+                if keep_prompts and line.startswith((b'{"type":"api-request"', b'{"type":"api-request-shape"')):
+                    header = line[:512].split(b',"params":', 1)[0].split(b',"shape":', 1)[0]
+                    stamp = re.search(rb'"timestamp":"([0-9T:Z.+-]+)"', header)
+                    if stamp and b'"cwd"' not in header:
+                        last_ts = stamp[1].decode("ascii")
+                        first_ts = first_ts or last_ts
+                        continue
                 try:
-                    o = json.loads(line)
+                    o = json.loads(line.decode("utf-8", errors="replace"))
                 except Exception:
                     continue
                 if not isinstance(o, dict):
@@ -119,7 +129,7 @@ def parse(jsonl: Path, keep_prompts: int = 0):
                 if o.get("type") == "summary" and not summary:
                     summary = o.get("summary")
                 c = o.get("cwd")
-                if c and (not cwds or cwds[-1] != c):
+                if isinstance(c, str) and c and (not cwds or cwds[-1] != c):
                     cwds.append(c)  # in order: the shell's cwd drifts as tools cd around
                 ts = o.get("timestamp")
                 if ts:
@@ -292,19 +302,61 @@ def load_links():
     return links
 
 
-def interactive_rows(projects, show_all=False):
+def local_sessions(directory):
+    """Look up conversations by their launch directory, even across Git roots."""
+    directory = Path(directory).resolve()
+    try:
+        repo = Path(git(directory, "rev-parse", "--show-toplevel")).resolve()
+    except (OSError, SessionError):
+        return interactive_rows([resolve_pdir(None)])
+    return interactive_rows([ROOT / encode(directory)], local_dir=directory, repo=repo)
+
+
+def visited_repo(row, repo):
+    """Match recorded directories by path components, never by prompt text."""
+    for raw in set(row["cwds"]):
+        path = Path(raw)
+        if not path.is_absolute():
+            continue
+        try:
+            path = path.resolve()
+        except (OSError, RuntimeError, ValueError):
+            continue  # A historical path may no longer resolve.
+        if path == repo or repo in path.parents:
+            return True
+    return False
+
+
+def interactive_rows(projects, show_all=False, *, local_dir=None, repo=None):
     """Include the whole family when browsing from either end of a worktree."""
     links = load_links()
     selected = {p.name for p in projects}
+    scanned = {}
+    rows = {}
+    if local_dir is not None:
+        for distance, ancestor in enumerate(local_dir.parents, start=1):
+            project = encode(ancestor)
+            if not (ROOT / project).is_dir():
+                continue
+            scanned[project] = collect(ROOT / project, keep_prompts=12)
+            for row in scanned[project]:
+                if (row["cwd"] and Path(row["cwd"]).resolve() == ancestor
+                        and visited_repo(row, repo)):
+                    # Retain the original launch directory for Enter, forks and merges.
+                    row["preferred_repo"] = repo
+                    row["ancestor_distance"] = distance
+                    rows[row["id"]] = row
     families = {link["main"]["id"] for link in links.values()
-                if show_all or any(link[k]["project"] in selected for k in ("main", "child"))}
+                if show_all or any(link[k]["project"] in selected or link[k]["id"] in rows
+                                   for k in ("main", "child", "parent"))}
     related = {link["child"]["id"]: link for link in links.values()
                if link["main"]["id"] in families}
     refs = {link[key]["id"]: link[key] for link in related.values()
             for key in ("child", "parent")}
-    rows = {}
     for project in selected | {ref["project"] for ref in refs.values()}:
-        for row in collect(ROOT / project, keep_prompts=12):
+        if project not in scanned:
+            scanned[project] = collect(ROOT / project, keep_prompts=12)
+        for row in scanned[project]:
             if project in selected or row["id"] in refs:
                 rows[row["id"]] = row
     children = {}
@@ -342,7 +394,9 @@ def interactive_rows(projects, show_all=False):
         for index, child in enumerate(descendants):
             visit(child, depth + 1, guides, index == len(descendants) - 1)
 
-    for row in sorted(rows.values(), key=recent, reverse=True):
+    # Keep local conversations first, then nearer launch directories.
+    for row in sorted(rows.values(), key=lambda r: (-r.get("ancestor_distance", 0), recent(r)),
+                      reverse=True):
         if row.get("link", {}).get("parent", {}).get("id") not in rows:
             visit(row, 0)
     return result
@@ -396,25 +450,39 @@ def branch_directory(row):
     except SessionError:
         repo = None
 
+    preferred = row.get("preferred_repo")
     if repo:
         print(f"Git repository: {repo}")
         choices = [(repo, True), *submodules(repo)]
+        if preferred and (preferred, False) in choices:
+            raise SessionError("The current submodule is no longer available.")
+        if preferred and (preferred, True) not in choices:
+            choices.append((preferred, True))
         for number, (directory, ready) in enumerate(choices, start=1):
-            label = "current repository" if directory == repo else "submodule"
+            if directory == preferred:
+                label = "current repository"
+            elif directory == repo:
+                label = "session repository" if preferred else "current repository"
+            else:
+                label = "submodule"
             if not ready:
                 label += ", not initialized"
             print(f"  {number}  {directory.relative_to(repo)} ({label})")
     else:
         # Offer recently visited checkouts without scanning the whole workspace.
         print(f"Git repository under {cwd} (or enter a relative path)")
-        paths = [Path.cwd(), *map(Path, reversed(row.get("cwds", [])))]
+        paths = [preferred or Path.cwd(), *map(Path, reversed(row.get("cwds", [])))]
         choices = [(path, True) for path in dict.fromkeys(paths)
                    if cwd in path.parents and (path / ".git").exists()]
         for number, (directory, _) in enumerate(choices, start=1):
             print(f"  {number}  {directory.relative_to(cwd)}")
 
     default = "1" if choices else ""
-    hint = " [1]" if choices else ""
+    if preferred:
+        if (preferred, True) not in choices:
+            raise SessionError("The current repository is no longer available.")
+        default = str(choices.index((preferred, True)) + 1)
+    hint = f" [{default}]" if default else ""
     choice = input(f"Repository number or path{hint}, q cancels: ").strip() or default
     if not choice or choice == "q":
         return None
@@ -923,6 +991,8 @@ def run_interactive(metas):
             link = m.get("link")
             heading = (f'{link["name"]} ← {link["parent"]["id"][:8]} · main {link["main"]["id"][:8]}'
                        if link else "recent prompts")
+            if not link and m.get("preferred_repo"):
+                heading = f'from {Path(m["cwd"]).name} · recent prompts'
             if link and link.get("last_merge"):
                 heading += f' · merged {link["last_merge"][:8]}'
             stdscr.addstr(
@@ -1046,8 +1116,12 @@ def main(argv) -> int:
 
     # Interactive mode handles --all itself (cross-project browse), so check it first.
     if interactive:
-        projects = project_dirs if show_all else [resolve_pdir(target)]
-        metas = interactive_rows(projects, show_all)
+        if show_all:
+            metas = interactive_rows(project_dirs, show_all=True)
+        elif target:
+            metas = interactive_rows([resolve_pdir(target)])
+        else:
+            metas = local_sessions(Path.cwd())
         if not metas:
             print("No sessions found. Try list-sessions -ai", file=sys.stderr)
             return 1

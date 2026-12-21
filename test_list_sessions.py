@@ -77,7 +77,7 @@ class SessionTests(SessionFixture):
         row = self.rows()[0]
         with patch.object(sessions, "run_interactive", return_value=("print", row)), \
                 patch.object(sessions, "claude") as agent, patch("builtins.print") as output:
-            self.assertEqual(sessions.main(["-i"]), 0)
+            self.assertEqual(sessions.main(["-i", str(self.repo)]), 0)
         agent.assert_not_called()
         self.assertEqual(shlex.split(output.call_args.args[0]),
                          ["cd", str(self.repo), "&&", "claude", "--resume", row["id"]])
@@ -290,6 +290,69 @@ class GitTests(SessionFixture):
         sessions.git(source, "config", "user.email", "tests@example.com")
         sessions.git(source, "config", "commit.gpgsign", "false")
         return outer, source
+
+    def session_visiting(self, launch, *visits):
+        ref = dict(id=str(uuid.uuid4()), cwd=str(launch), project=sessions.encode(launch))
+        self.write_session(ref)
+        with sessions.transcript(ref).open("a") as fh:
+            for directory in visits:
+                print(json.dumps(dict(cwd=str(directory))), file=fh)
+        return ref
+
+    def test_local_picker_discovers_only_ancestors_that_visited_checkout(self):
+        outer, source = self.detached_submodule()
+        workspace = outer.parent
+        visitor = self.session_visiting(workspace, source / "src/lib", outer)
+        self.session_visiting(workspace, outer, str(source) + "-other")
+        self.session_visiting(outer, outer / "deps")
+        # The submodule has no Claude project of its own.
+        with patch.object(sessions.Path, "cwd", return_value=source), \
+                patch.object(sessions, "run_interactive", return_value=None) as picker:
+            self.assertEqual(sessions.main(["-i"]), 0)
+        rows = picker.call_args.args[0]
+        self.assertEqual([row["id"] for row in rows], [visitor["id"]])
+        self.assertEqual(sessions.reference(rows[0]), visitor)
+        with patch("builtins.input", return_value=""):
+            self.assertEqual(sessions.branch_directory(rows[0]), source)
+        with patch.object(sessions, "claude") as agent:
+            sessions.session_action("resume", rows[0])
+        agent.assert_called_once_with(str(workspace), "--resume", visitor["id"])
+
+    def test_api_payloads_and_mentions_do_not_count_as_visits(self):
+        visitor = self.session_visiting(self.repo.parent)
+        path = sessions.transcript(visitor)
+        with path.open("a") as fh:
+            print(json.dumps(dict(type="user", message=dict(content=str(self.repo)))), file=fh)
+            trace = dict(type="api-request", timestamp="2026-04-01T12:00:00Z",
+                         params=dict(cwd=str(self.repo)))
+            print(json.dumps(trace, separators=(",", ":")), file=fh)
+        parsed = sessions.parse(path, keep_prompts=12)
+        self.assertEqual(parsed["last"], trace["timestamp"])
+        self.assertEqual(parsed["cwds"], [str(self.repo.parent)])
+        self.assertEqual([r["id"] for r in sessions.local_sessions(self.repo)], [self.parent["id"]])
+
+    def test_local_picker_preserves_families_and_defaults_to_nested_repo(self):
+        outer, source = self.detached_submodule()
+        visitor = self.session_visiting(outer, source)
+        farther = self.session_visiting(outer.parent, source)
+        direct = self.session_visiting(source / "src")
+        # An unrelated conversation in the ancestor project must stay hidden.
+        self.session_visiting(outer)
+        link = sessions.new_link(visitor, "branch", "nested", directory=source)
+        with patch.object(sessions, "claude", self.agent):
+            sessions.setup_worktree(link)
+        sessions.save_link(link)
+        self.write_session(link["child"])
+        rows = sessions.local_sessions(source / "src")
+        self.assertEqual([r["id"] for r in rows],
+                         [direct["id"], visitor["id"], link["child"]["id"], farther["id"]])
+        self.assertEqual(rows[2]["depth"], 1)
+        self.assertNotIn("preferred_repo", rows[2])
+        with patch("builtins.input", return_value=""):
+            self.assertEqual(sessions.branch_directory(rows[1]), source)
+            self.assertEqual(sessions.branch_directory(rows[2]), Path(link["worktree"]))
+        with patch("builtins.input", return_value="1"):
+            self.assertEqual(sessions.branch_directory(rows[1]), outer)
 
     def test_repository_before_name_and_default_preserves_launch_directory(self):
         cwd = self.repo / "src"

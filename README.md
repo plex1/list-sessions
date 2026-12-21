@@ -72,6 +72,28 @@ get context, not just the last message.
 Use `list-sessions -ai` (or `-ia`) to browse every project. To return to a branch,
 press `t`, highlight the branch and press `Enter`. Claude opens in its worktree.
 
+### Start inside a nested repository
+
+If you started Claude in a parent workspace and later worked in a dependency,
+you can run the picker directly from that dependency. For example, from the
+workspace where you launched Claude, run
+
+```bash
+cd rtlscout/deps/spire-hdl
+list-sessions -i
+```
+
+Inside Git, `-i` shows local sessions first, followed by sessions launched in
+ancestor directories whose transcripts record a working directory in this
+checkout. It checks the nearest ancestors first and keeps linked branches
+together. A path mentioned only in a prompt does not count as a visit.
+
+Select the workspace session and press `b` or `s`. The repository prompt
+defaults to the checkout where you ran the picker. Press Enter to accept it,
+then name the branch and review the plan. The original workspace session
+remains the parent. Pressing Enter on that session in the picker still
+resumes Claude in its original launch directory.
+
 ### Visual branch tree
 
 Press `t` to switch between the list and the tree. Both views keep your
@@ -122,8 +144,9 @@ Git repository: /work/rtlscout
 Repository number or path [1], q cancels:
 ```
 
-Press Enter to keep the session's current repository, or enter `2` or
-`deps/spire-hdl` to work on the submodule alone. The picker also lists
+Here, Enter keeps the session's current repository. Enter `2` or
+`deps/spire-hdl` to work on the submodule alone. When you find an ancestor
+session from inside the submodule, the default changes to `[2]`. The picker also lists
 nested submodules. It leaves uninitialized submodules untouched. If you
 choose the current repository, a session launched in a subdirectory opens
 in the same relative location in the new worktree.
