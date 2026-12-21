@@ -123,6 +123,27 @@ account. Work only in repositories you trust.
    `parser` and press `m` to integrate the result under `src/parser` in the
    original checkout. Review conflicts with Claude before accepting a resolution.
 
+#### Branch from a workspace or detached submodule
+
+You can press `b` without running `git worktree add` first. For example, if
+your session started in a workspace above the repository you want to edit,
+use the existing conversation as the parent.
+
+1. Run `list-sessions -ai`, select the workspace session and press `b`.
+2. Name the branch, for example `to-mlir`. If the launch directory is outside
+   Git, the picker asks for the repository underneath it. Press Enter to
+   accept the suggested path or type a path such as `rtlscout/deps/spire-hdl`.
+3. Check the source commit and worktree locations, then confirm with `y`.
+   The agent creates the worktrees and opens the fork on `sessions/to-mlir`.
+
+When the source has a **detached HEAD**, the agent also creates a named
+integration branch under `session-bases/` with its own worktree. Pressing
+`m` merges there and resumes the parent conversation. Later branches from
+the same parent session and detached commit reuse that integration worktree,
+including any changes already merged. Submodule worktrees go outside the
+enclosing repository. The original checkout stays detached and the enclosing
+repository's submodule pointer stays unchanged.
+
 #### What the agents do
 
 - **Setup** uses the current checked-out commit. A one-shot Claude agent gets
@@ -142,7 +163,7 @@ account. Work only in repositories you trust.
   merged commit in the preview. A plain fork or an already integrated commit
   gets a conversation-only merge.
 
-Git actions require clean, named branches. Commit changes in the child
+Git actions require clean checkouts. Commit changes in the child
 before merging. The picker checks both checkouts and stops if either tip
 changes during confirmation. It leaves branches and worktrees in place.
 If interrupted, check the displayed locations for partial Git operations.

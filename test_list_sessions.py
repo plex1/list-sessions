@@ -224,6 +224,71 @@ class GitTests(SessionFixture):
         self.write_session(link["child"])
         return link
 
+    def test_workspace_session_branches_from_detached_submodule(self):
+        workspace = self.repo.parent / "workspace"
+        outer = workspace / "outer"
+        outer.mkdir(parents=True)
+        sessions.git(outer, "init", "-q")
+        sessions.git(outer, "-c", "protocol.file.allow=always", "submodule", "add",
+                     str(self.repo), "deps/lib")
+        sessions.git(outer, "-c", "user.name=Tests", "-c", "user.email=tests@example.com",
+                     "-c", "commit.gpgsign=false", "commit", "-qm", "pin dependency")
+        source = outer / "deps/lib"
+        sessions.git(source, "checkout", "--detach")
+        sessions.git(source, "config", "user.name", "Tests")
+        sessions.git(source, "config", "user.email", "tests@example.com")
+        sessions.git(source, "config", "commit.gpgsign", "false")
+        head = sessions.git(source, "rev-parse", "HEAD")
+        parent = dict(self.parent, cwd=str(workspace), project=sessions.encode(workspace),
+                      cwds=[str(workspace), str(source)])
+        self.write_session(parent)
+
+        with patch("builtins.input", side_effect=["to-mlir", "", "y"]), \
+                patch.object(sessions, "claude", self.agent), patch.object(sessions, "launch_fork") as launch:
+            sessions.session_action("branch", parent)
+        link = launch.call_args.args[0]
+        self.assertTrue(link["create_base"])
+        self.assertEqual(link["parent"]["cwd"], str(workspace))
+        self.assertEqual(link["detached_source"], str(source))
+        self.assertEqual(sessions.git(link["worktree"], "branch", "--show-current"), "sessions/to-mlir")
+        for key in ("repo", "worktree"):
+            self.assertNotIn(outer, Path(link[key]).parents)
+        self.write_session(link["child"])
+        (Path(link["worktree"]) / "readme").write_text("updated\n")
+        sessions.git(link["worktree"], "commit", "-qam", "export MLIR")
+        with patch.object(sessions, "claude", self.agent):
+            sessions.merge_session(self.rows(parent)[1], sessions.merge_plan(link))
+        self.assertEqual((Path(link["repo"]) / "readme").read_text(), "updated\n")
+        self.assertEqual((source / "readme").read_text(), "unchanged\n")
+        self.assertEqual(sessions.git(source, "branch", "--show-current"), "")
+        self.assertEqual(sessions.git(source, "rev-parse", "HEAD"), head)
+        self.assertEqual(sessions.git(outer, "status", "--porcelain"), "")
+
+        sibling = sessions.new_link(parent, "branch", "tests", directory=source)
+        self.assertEqual(sibling["repo"], link["repo"])
+        self.assertEqual(sibling["head"], sessions.git(link["repo"], "rev-parse", "HEAD"))
+        self.assertEqual(len(sessions.setup_commands(sibling)), 1)
+        with patch.object(sessions, "claude", self.agent):
+            sessions.setup_worktree(sibling)
+        self.assertEqual((Path(sibling["worktree"]) / "readme").read_text(), "updated\n")
+
+    def test_detached_subtree_rejoins_only_in_integration_worktree(self):
+        sessions.git(self.repo, "checkout", "--detach")
+        head = sessions.git(self.repo, "rev-parse", "HEAD")
+        link = self.create(self.parent, "subtree", "library", "src/lib")
+        self.assertNotEqual(sessions.git(link["repo"], "rev-parse", "HEAD"), head)
+        self.assertEqual(sessions.git(self.repo, "rev-parse", "HEAD"), head)
+        self.assertEqual(sessions.git(self.repo, "branch", "--show-current"), "")
+        self.assertTrue((Path(link["worktree"]) / "code").exists())
+
+    def test_detached_source_changed_before_confirmation(self):
+        sessions.git(self.repo, "checkout", "--detach")
+        link = sessions.new_link(self.parent, "branch", "feature")
+        sessions.git(self.repo, "checkout", "main")
+        with patch.object(sessions, "claude") as agent, self.assertRaises(sessions.SessionError):
+            sessions.setup_worktree(link)
+        agent.assert_not_called()
+
     def test_nested_branch_from_subtree(self):
         outer = self.create(self.parent, "subtree", "library", "src/lib")
         source = Path(outer["worktree"])
