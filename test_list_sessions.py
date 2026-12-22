@@ -346,6 +346,87 @@ class GitFixture(SessionFixture):
 
 
 class GitTests(GitFixture):
+    def test_reparent_nested_branch_then_merge_directly(self):
+        parent = self.create(self.parent, "branch", "noflowy")
+        sessions.git(parent["worktree"], "commit", "-qm", "remove flowy", "--allow-empty")
+        child = self.create(self.rows()[1], "branch", "opwidth")
+        with self.assertRaisesRegex(sessions.SessionError, "does not contain"):
+            sessions.reparent_plan(child, self.parent)
+        with patch.object(sessions, "claude", self.agent):
+            sessions.merge_session(self.rows()[1], sessions.merge_plan(parent))
+        review = sessions.new_link(self.rows()[2], "independent", "review")
+        sessions.save_link(review)
+        self.write_session(review["child"])
+        pending = Path(child["worktree"]) / "readme"
+        pending.write_text("edits\n")
+        proposed = sessions.reparent_plan(child, self.parent)
+        self.assertEqual({k for k in child if proposed[0][k] != child[k]}, {"parent", "repo", "target"})
+        sessions.apply_reparent(child, proposed)
+        sessions.mark_started(child)  # The original launcher exits after the move.
+        saved = sessions.load_links()[child["child"]["id"]]
+        self.assertEqual(saved["parent"], saved["main"])
+        self.assertEqual(saved["repo"], str(self.repo))
+        self.assertEqual(saved["target"], "main")
+        self.assertEqual(pending.read_text(), "edits\n")
+        self.assertEqual(sessions.load_links()[review["child"]["id"]], review)
+        with self.assertRaisesRegex(sessions.SessionError, "Commit or set aside"):
+            sessions.merge_plan(saved)
+        sessions.git(child["worktree"], "commit", "-qam", "change widths")
+        rows = {r["id"]: r for r in self.rows()}
+        self.assertEqual(rows[review["child"]["id"]]["depth"], 2)
+        with patch.object(sessions, "claude", self.agent):
+            sessions.merge_session(rows[child["child"]["id"]], sessions.merge_plan(saved))
+        self.assertEqual((self.repo / "readme").read_text(), "edits\n")
+        self.assertEqual((Path(parent["worktree"]) / "readme").read_text(), "unchanged\n")
+
+    def test_reparent_does_not_move_across_subtrees_or_unrelated_repos(self):
+        self.create(self.parent, "subtree", "library", "src/lib")
+        child = self.create(self.rows()[1], "branch", "change")
+        with self.assertRaisesRegex(sessions.SessionError, "subtree boundary"):
+            sessions.reparent_plan(child, self.parent)
+        other, _ = self.detached_submodule()
+        branch = self.create(self.parent, "branch", "feature")
+        sibling = sessions.new_link(self.parent, "branch", "other", directory=other)
+        with patch.object(sessions, "claude", self.agent):
+            sessions.setup_worktree(sibling)
+        sessions.save_link(sibling)
+        self.write_session(sibling["child"])
+        with self.assertRaisesRegex(sessions.SessionError, "same Git repository"):
+            sessions.reparent_plan(branch, sibling["child"])
+
+    def test_reparent_to_sibling_checks_refs_again_and_rejects_stale_merges(self):
+        first = self.create(self.parent, "branch", "first")
+        second = self.create(self.parent, "branch", "second")
+        preview = sessions.reparent_plan(first, second["child"])
+        self.assertEqual(preview[0]["target"], second["branch"])
+        sessions.git(second["worktree"], "commit", "-qm", "changed", "--allow-empty")
+        with self.assertRaisesRegex(sessions.SessionError, "changed"):
+            sessions.apply_reparent(first, preview)
+        self.assertEqual(sessions.load_links()[first["child"]["id"]], first)
+        sessions.apply_reparent(first, sessions.reparent_plan(first, second["child"]))
+        with self.assertRaisesRegex(sessions.SessionError, "parent changed"):
+            sessions.verify_merge(first, first["base"])
+        with self.assertRaisesRegex(sessions.SessionError, "descendant"):
+            sessions.reparent_plan(second, first["child"])
+
+    def test_reparent_picker_cancel_confirm_and_keep_selection(self):
+        import curses
+        from unittest.mock import Mock
+
+        self.create(self.parent, "branch", "noflowy")
+        child = self.create(self.rows()[1], "branch", "opwidth")
+        screen = Mock()
+        screen.getmaxyx.return_value = (24, 90)
+        screen.getch.side_effect = map(ord, "tjjP\nqp" "tjjP\nyp")
+        with patch("sys.stdin.isatty", return_value=True), patch("sys.stdout.isatty", return_value=True), \
+                patch.object(curses, "wrapper", lambda draw: draw(screen)), patch.object(curses, "curs_set"), \
+                patch.object(sessions, "claude") as agent:
+            for depth in (2, 1):
+                action, row = sessions.run_interactive(self.rows(), reload_rows=lambda _: self.rows())
+                self.assertEqual((action, row["id"], row["depth"]), ("print", child["child"]["id"], depth))
+            agent.assert_not_called()
+        self.assertTrue(any("Merge into main" in call.args[2] for call in screen.addstr.call_args_list))
+
     def test_directory_toggle_and_small_screen_details(self):
         import curses
         from unittest.mock import Mock

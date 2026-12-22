@@ -68,6 +68,7 @@ prompts. Use `list-sessions -ai` (or `-ia`) to browse every project.
 - `Enter` resumes the highlighted session with its original agent in its
   launch directory. Your shell stays in the original directory when you exit.
 - `p` prints the corresponding `claude --resume` or `codex resume` command.
+- `P` (Shift+P) changes a child's parent within its session tree.
 - `t` toggles the tree. Highlight a branch and press `Enter` to reopen its worktree.
 - `d` in the tree shows or hides a launch directory beneath each session.
 - `Tab` cycles through preview details when the terminal is too short to show them all.
@@ -276,11 +277,44 @@ in different directories.
 | `b` | Fork into a new Git branch and worktree containing the full repository. |
 | `s` | Split a tracked directory into its own Git branch and worktree, then fork there. |
 | `m` | Ask the child for a handover, then open the parent for review and integration. |
+| `P` | Reparent a child and update where future handovers and merges go. |
 
 Use an authenticated CLI for each agent you run. Claude Code needs
 `--fork-session` and `--session-id`. Codex needs `exec fork`, `--json`,
 `--ephemeral` and `resume`. Git actions require a POSIX shell, Git worktrees
 and, for `s`, `git subtree`. Work only in repositories you trust.
+
+#### Move a branch to a different parent
+
+Suppose you created `opwidth` under `noflowy` and have since merged `noflowy`
+into `main`. To send future `opwidth` changes directly to `main`,
+
+1. Run `list-sessions -i`, press `t`, highlight **opwidth** and press **Shift+P**.
+2. Select **main** with the arrow keys or `j`/`k`. Press Enter to preview the
+   receiving agent, branch and directory. For this example, check that the
+   target is `sessions/main` in the original checkout.
+3. Press `y` to confirm, `n` to select another parent or `q` to cancel.
+   The tree refreshes with `opwidth` selected. When the work is committed,
+   pressing `m` on it will now send the handover directly to `main`.
+
+This updates the local session link. The worktree stays at its existing
+path, even if the old parent's name is part of it. Commits, edits, session
+IDs and transcripts stay intact. Earlier messages can still mention the old
+parent. Children of the moved session follow it in the tree. Future
+`--wait-for parent` requests use the new parent. Existing waits keep their
+original target.
+
+The picker excludes the current parent, the child itself and its descendants.
+For Git worktrees it checks the repository, branch names, subtree boundaries
+and whether the new target contains the child's base commit. It repeats
+these checks on confirmation. Changing the Git destination clears the old
+merge marker. No merge or rebase runs when you press `P`. You can keep local
+edits, but `m` still requires clean checkouts. Forks and independent sessions
+only change the recipient of future conversation handovers.
+
+In Herdr, let active turns finish first. If the child is still on its first
+launch from an older version of the picker, exit that agent once before
+moving it. Older launchers save their original link on exit.
 
 #### Switching agents and cancelling
 

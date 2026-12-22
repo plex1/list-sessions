@@ -103,6 +103,31 @@ class HerdrTests(base.SessionFixture):
         with self.assertRaisesRegex(sessions.SessionError, "multiple"):
             sessions.wait_target(tabs, "parent")
 
+    def test_reparent_respects_active_turns_and_old_launchers(self):
+        tabs, job = self.waiting_pair()
+        link = sessions.load_links()[job["caller"]["id"]]
+        with self.assertRaisesRegex(sessions.SessionError, "transcripts"):
+            sessions.reparent_plan(link, self.parent, tabs)
+        from test_agents import write_codex
+        write_codex(self.repo, sid=link["child"]["id"])
+        with self.assertRaisesRegex(sessions.SessionError, "finish their turns"):
+            sessions.reparent_plan(link, self.parent, tabs)
+        self.panes[1]["agent_status"] = "idle"
+        marker = sessions.tab_state("term_1")
+        marker.parent.mkdir(parents=True)
+        marker.write_text(json.dumps(dict(pid=os.getpid(), agent="codex", id=link["child"]["id"])))
+        with self.assertRaisesRegex(sessions.SessionError, "old launcher"):
+            sessions.reparent_plan(link, self.parent, tabs)
+        tabs.track(link["child"])
+        with patch.object(sessions, "git") as git:
+            preview = sessions.reparent_plan(link, self.parent, tabs)
+            self.assertTrue(sessions.cross_agent(preview[0]))
+            sessions.apply_reparent(link, preview, tabs)
+            git.assert_not_called()
+        self.assertEqual(sessions.wait_target(tabs, "parent")["id"], self.parent["id"])
+        self.assertNotEqual(job["target"]["id"], self.parent["id"])
+        self.assertFalse(any("prompt" in call for call in self.calls))
+
     def test_wait_uses_tree_status_and_waits_for_both_agents(self):
         tabs, job = self.waiting_pair()
         with patch.object(tabs, "status", wraps=tabs.status) as status:

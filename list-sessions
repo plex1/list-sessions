@@ -29,6 +29,7 @@ n starts an independent conversation in the same directory, with no inherited
 history or handover. f forks the conversation in place. b creates a Git
 worktree and s splits a tracked subtree into its own worktree.
 m asks the child for a handover before the parent reviews and merges the work.
+P changes a child's parent within its session tree. Enter previews, y confirms.
 Press a to switch the child agent (Claude or Codex) for n, f, b or s.
 Cross-agent handovers require confirmation. Independent sessions skip this on creation.
 Enter resumes the original agent and m always returns to the recorded parent.
@@ -469,6 +470,25 @@ def load_links():
     return links
 
 
+@contextmanager
+def editing_links():
+    """Serialize parent changes with late updates from other picker tabs."""
+    import fcntl
+    directory = state_dir()
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with (directory / "links.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def mark_started(link):
+    # Interactive Claude can exit hours after the link was created.
+    with editing_links():
+        current = load_links().get(link["child"]["id"], link)
+        link["started"] = True
+        save_link(dict(current, started=True))
+
+
 def local_sessions(directory, codex=None, *, ancestor_repo=None):
     """Only search parent directories when the user requests a wider view."""
     directory = Path(directory).resolve()
@@ -579,18 +599,22 @@ def git(cwd, *args):
     return proc.stdout.strip()
 
 
-def clean_head(repo, branch, *, allow_detached=False):
+def checkout_head(repo, branch, *, allow_detached=False, allow_edits=False):
     if Path(git(repo, "rev-parse", "--show-toplevel")).resolve() != Path(repo):
         raise SessionError(f"Expected Git root at {repo}")
     if git(repo, "branch", "--show-current") != branch or (not branch and not allow_detached):
         raise SessionError(f"Expected branch {branch or '(attached HEAD)'} in {repo}")
-    if git(repo, "status", "--porcelain", "--untracked-files=normal"):
+    if not allow_edits and git(repo, "status", "--porcelain", "--untracked-files=normal"):
         raise SessionError(f"Commit or set aside changes in {repo} first.")
     gitdir = Path(git(repo, "rev-parse", "--absolute-git-dir"))
     if any((gitdir / name).exists() for name in (
             "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply")):
         raise SessionError(f"Finish the current Git operation in {repo} first.")
     return git(repo, "rev-parse", "--verify", "HEAD")
+
+
+def clean_head(repo, branch, *, allow_detached=False):
+    return checkout_head(repo, branch, allow_detached=allow_detached)
 
 
 def submodules(repo):
@@ -1339,7 +1363,7 @@ class Herdr:
 
     def track(self, ref, name=None):
         with tempfile.NamedTemporaryFile("w", dir=self.marker.parent, delete=False) as stream:
-            json.dump(dict(pid=os.getpid(), agent=owner(ref), id=ref["id"]), stream)
+            json.dump(dict(pid=os.getpid(), agent=owner(ref), id=ref["id"], preserves_link=True), stream)
         os.replace(stream.name, self.marker)
         if name:
             try:
@@ -1628,8 +1652,7 @@ def launch_child(link, handover=None, worker=None):
         return launch_codex_child(link, "Reply only 'Ready' and wait for my task. Do not use tools or read files.", worker=worker)
     claude(child["cwd"], "--session-id", child["id"], "--name", link["name"])
     if transcript(child).is_file():
-        link["started"] = True
-        save_link(link)
+        mark_started(link)
 
 
 def launch_fork(link, handover=None, worker=None):
@@ -1671,8 +1694,7 @@ def launch_fork(link, handover=None, worker=None):
                "--session-id", child["id"], "--name", link["name"],
                "--append-system-prompt", context, start)
     if transcript(child).is_file():
-        link["started"] = True
-        save_link(link)
+        mark_started(link)
         if cross_agent(link):
             open_agent(child)
 
@@ -1683,25 +1705,125 @@ class MergePlan(NamedTuple):
     command: Optional[str] = None
 
 
-def merge_plan(link):
-    if link["kind"] in SHARED_KINDS:
-        return MergePlan()
+def checked_tips(link, *, allow_edits=False):
     repo, source = link["repo"], link["worktree"]
-    target_head = clean_head(repo, link["target"])
-    tip = clean_head(source, link["branch"])
+    target_head = checkout_head(repo, link["target"], allow_edits=allow_edits)
+    tip = checkout_head(source, link["branch"], allow_edits=allow_edits)
     if git(repo, "rev-parse", "refs/heads/" + link["branch"]) != tip:
         raise SessionError("The worktree and source branch disagree.")
     git(repo, "merge-base", "--is-ancestor", link["base"], tip)
-    git(repo, "merge-base", "--is-ancestor", link["base"], "HEAD")
-    if git(repo, "merge-base", tip, "HEAD") == tip:
+    try:
+        git(repo, "merge-base", "--is-ancestor", link["base"], target_head)
+    except SessionError as exc:
+        raise SessionError(f'{link["target"]} does not contain the child base {link["base"][:12]}.') from exc
+    if link["kind"] == "subtree":
+        if git(repo, "cat-file", "-t", target_head + ":" + link["prefix"]) != "tree":
+            raise SessionError("The target subtree has been replaced.")
+    return MergePlan(tip, target_head)
+
+
+def merge_plan(link):
+    if link["kind"] in SHARED_KINDS:
+        return MergePlan()
+    repo = link["repo"]
+    tip, target_head, _ = checked_tips(link)
+    if git(repo, "merge-base", tip, target_head) == tip:
         return MergePlan(tip, target_head)
     if link["kind"] == "subtree":
-        if git(repo, "cat-file", "-t", "HEAD:" + link["prefix"]) != "tree":
-            raise SessionError("The target subtree has been replaced.")
         args = ["subtree", "merge", "--prefix=" + link["prefix"], tip]
     else:
         args = ["merge", "--no-ff", "--no-edit", tip]
     return MergePlan(tip, target_head, shlex.join(["git", "-C", repo, *args]))
+
+
+def parent_chain(link, parent, links):
+    """Walk from a proposed parent to the original main, excluding the child."""
+    seen = {session_key(link["child"])}
+    root = session_key(link["main"])
+    chain = []
+    while session_key(parent) != root:
+        key = session_key(parent)
+        if key in seen:
+            raise SessionError("Cannot move a session under itself or a descendant.")
+        seen.add(key)
+        edge = links.get(parent["id"])
+        if not edge or session_key(edge["child"]) != key or session_key(edge["main"]) != root:
+            raise SessionError("Choose a parent in the same session tree.")
+        chain.append(edge)
+        parent = edge["parent"]
+    return chain
+
+
+def reparent_plan(link, parent, tabs=None):
+    """Resolve the receiving checkout without changing the child's Git history."""
+    links = load_links()
+    if links.get(link["child"]["id"]) != link:
+        raise SessionError("Session link changed. Refresh and try again.")
+    if session_key(parent) == session_key(link["parent"]):
+        raise SessionError("That session is already the parent.")
+    chain = parent_chain(link, parent, links)
+    parent = chain[0]["child"] if chain else link["main"]
+    if not transcript(link["child"]).is_file() or not transcript(parent).is_file():
+        raise SessionError("Both sessions must have started and have local transcripts.")
+    if not Path(parent["cwd"]).is_dir():
+        raise SessionError("The parent launch directory is unavailable.")
+    if tabs:
+        tabs.poll()
+        for ref in (link["child"], link["parent"], parent):
+            if tabs.status(ref) in ("Working", "Blocked"):
+                raise SessionError("Wait for the child and both parents to finish their turns.")
+        # Launchers predating P save their entire stale link on first exit.
+        key = session_key(link["child"])
+        pane = tabs.panes.get(key)
+        if pane and not link.get("started") and tracked_key(pane) == key:
+            marker = json.loads(tab_state(pane["terminal_id"]).read_text())
+            if not marker.get("preserves_link"):
+                raise SessionError("Exit the child's old launcher once before reparenting.")
+    updated = dict(link, parent=parent)
+    if link["kind"] in SHARED_KINDS:
+        return updated, MergePlan()
+
+    previous = parent_chain(link, link["parent"], links)
+
+    def subtree_scope(edges):
+        return next((edge["child"]["id"] for edge in edges if edge["kind"] == "subtree"), None)
+
+    if subtree_scope(previous) != subtree_scope(chain):
+        raise SessionError("Cannot move a worktree across a subtree boundary.")
+    # A workspace main can be above the selected submodule. Follow the
+    # original family's recorded integration checkout, including detached bases.
+    anchor = next((edge for edge in reversed([link, *previous])
+                   if edge["kind"] in WORKTREE_KINDS), link)
+    destination = next((edge for edge in chain if edge["kind"] in WORKTREE_KINDS), None)
+    if destination:
+        repo, target = destination["worktree"], destination["branch"]
+    else:
+        repo, target = anchor["repo"], anchor["target"]
+    if chain and chain[0]["kind"] in SHARED_KINDS:
+        if Path(git(parent["cwd"], "rev-parse", "--show-toplevel")).resolve() != Path(repo):
+            raise SessionError("That conversation runs in a different checkout.")
+
+    def common_dir(path):
+        return (Path(path) / git(path, "rev-parse", "--git-common-dir")).resolve()
+
+    if common_dir(repo) != common_dir(link["worktree"]) or target == link["branch"]:
+        raise SessionError("The parent must use another branch of the same Git repository.")
+    updated.update(repo=repo, target=target)
+    if (repo, target) != (link["repo"], link["target"]):
+        updated.pop("last_merge", None)
+        for key in ("create_base", "detached_source", "source_head", "attach_here"):
+            updated.pop(key, None)
+            if not destination and key in anchor:
+                updated[key] = anchor[key]
+    return updated, checked_tips(updated, allow_edits=True)
+
+
+def apply_reparent(link, proposed, tabs=None):
+    with editing_links():
+        updated, _ = proposed
+        if reparent_plan(link, updated["parent"], tabs) != proposed:
+            raise SessionError("The merge destination or commits changed. Review again.")
+        save_link(updated)
 
 
 def child_handover(link, plan, worker=None):
@@ -1730,8 +1852,12 @@ def verify_merge(link, tip):
     head = clean_head(link["repo"], link["target"])
     if git(link["repo"], "merge-base", tip, head) != tip:
         raise SessionError(f"Merge incomplete. {tip[:12]} is not in the target history.")
-    link["last_merge"] = tip
-    save_link(link)
+    with editing_links():
+        current = load_links().get(link["child"]["id"])
+        if not current or current["parent"] != link["parent"]:
+            raise SessionError("The session parent changed during the merge.")
+        link["last_merge"] = tip
+        save_link(dict(current, last_merge=tip))
 
 
 def merge_session(row, plan, worker=None):
@@ -1739,7 +1865,7 @@ def merge_session(row, plan, worker=None):
     parent, child = link["parent"], link["child"]
     if not transcript(child).is_file():
         raise SessionError("Start the child session before merging.")
-    if merge_plan(link) != plan:
+    if load_links().get(child["id"], {}).get("parent") != parent or merge_plan(link) != plan:
         raise SessionError("The merge plan changed. Review it again.")
     mixed = cross_agent(link)
     if mixed:
@@ -1750,7 +1876,7 @@ def merge_session(row, plan, worker=None):
         handover = confirm_transfer(handover, parent)
         if not handover:
             return
-    if merge_plan(link) != plan:
+    if load_links().get(child["id"], {}).get("parent") != parent or merge_plan(link) != plan:
         raise SessionError("The merge plan changed during handover. Review it again.")
     tip, target_head, command = plan
     missing = not transcript(parent).is_file()
@@ -2062,7 +2188,7 @@ def preview_fields(row):
         lineage = "(main)" if session_key(main) == session_key(parent) else f"· main {short_id(main)}"
         fields.append(("Parent agent", f"{AGENTS[owner(parent)]} {short_id(parent)} {lineage}"))
         if link["kind"] in SHARED_KINDS:
-            fields.append(("Merge into", "Parent conversation only · shared files"))
+            fields.append(("Merge into", "Parent conversation only"))
         else:
             if link["branch"] != branch:
                 fields.append(("Expected", link["branch"]))
@@ -2072,6 +2198,83 @@ def preview_fields(row):
             if link.get("last_merge"):
                 fields.append(("Last merged", link["last_merge"][:12]))
     return fields
+
+
+def pick_parent(screen, row, rows, tabs, selected_attr, bar_attr):
+    """Keep the picker open while changing a local session link."""
+    import curses
+    link = row.get("link")
+    if not link or row.get("pending"):
+        raise SessionError("Select a started child session to reparent.")
+    links = load_links()
+    choices = []
+    for candidate in rows:
+        if candidate.get("pending") or session_key(candidate) == session_key(link["parent"]):
+            continue
+        try:
+            parent_chain(link, candidate, links)
+        except SessionError:
+            continue
+        choices.append(candidate)
+    if not choices:
+        raise SessionError("No other parents in this tree. Descendants cannot be parents.")
+    index = 0
+    proposed = None
+    notice = ""
+    while True:
+        height, width = screen.getmaxyx()
+        if height < 8 or width < 40:
+            return None
+        screen.erase()
+        def line(y, text, attr=curses.A_NORMAL, tail=False):
+            screen.addstr(y, 0, fit_text(text, width - 1, pad=True, tail=tail), attr)
+
+        line(0, f' Reparent {link["name"]} · currently under {parent_name(link)}', bar_attr)
+        if proposed is None:
+            top = max(0, index - height + 3)
+            for pos in range(top, min(len(choices), top + height - 2)):
+                item = choices[pos]
+                name = item["link"]["name"] if item.get("link") else "main"
+                marker = "▸" if pos == index else " "
+                line(1 + pos - top, f'{marker} [{AGENTS[owner(item)]}] {name} · {short_id(item)}',
+                     selected_attr if pos == index else curses.A_NORMAL)
+            footer = notice or " ↑↓ parent · Enter preview · q cancel"
+        else:
+            updated, plan = proposed
+            parent = updated["parent"]
+            line(1, f' → [{AGENTS[owner(parent)]}] {parent_name(updated)} · {short_id(parent)}', selected_attr)
+            if plan.tip:
+                line(2, f' Merge into {updated["target"]} at {plan.target_head[:8]}')
+                line(3, updated["repo"], tail=True)
+                line(4, f' Child {updated["branch"]} at {plan.tip[:8]}')
+            else:
+                line(2, " Conversation only")
+                line(3, parent["cwd"], tail=True)
+            line(5, " Files and existing chat stay in place.")
+            if cross_agent(updated):
+                line(6, " Future handovers cross agents.")
+            footer = " y confirm · n back · q cancel"
+        line(height - 1, footer, bar_attr)
+        screen.refresh()
+        key = screen.getch()
+        if key in (ord("q"), 27):
+            return None
+        if proposed is not None:
+            if key == ord("y"):
+                apply_reparent(link, proposed, tabs)
+                return parent_name(proposed[0])
+            if key in (ord("n"), curses.KEY_LEFT):
+                proposed = None
+        elif key in (curses.KEY_UP, ord("k"), curses.KEY_DOWN, ord("j")):
+            delta = -1 if key in (curses.KEY_UP, ord("k")) else 1
+            index = (index + delta) % len(choices)
+            notice = ""
+        elif key in (curses.KEY_ENTER, 10, 13):
+            try:
+                proposed = reparent_plan(link, choices[index], tabs)
+                notice = ""
+            except (OSError, SessionError) as exc:
+                notice = str(exc)
 
 
 def run_interactive(local_rows, load_ancestors=None, *, tabs=None, reload_rows=None):
@@ -2255,6 +2458,8 @@ def run_interactive(local_rows, load_ancestors=None, *, tabs=None, reload_rows=N
 
             destination = child_agent or owner(m)
             actions = f" a child [{AGENTS[destination]}]  n independent  f fork  b branch  s subtree  m merge"
+            if link and not m.get("pending"):
+                actions = " P reparent " + actions
             if not m.get("pending"):
                 actions += "  p print command" if W >= 91 else "  p print"
             if pages > 1:
@@ -2304,6 +2509,19 @@ def run_interactive(local_rows, load_ancestors=None, *, tabs=None, reload_rows=N
                 sel = len(metas) - 1
             elif k == ord("p") and not m.get("pending"):
                 return "print", m
+            elif k == ord("P"):
+                try:
+                    name = pick_parent(stdscr, m, metas, tabs, sel_attr, bar_attr)
+                    if name:
+                        local_rows = reload_rows(False)
+                        expanded_rows = reload_rows(True) if expanded else None
+                        metas = expanded_rows if expanded else local_rows
+                        positions = {session_key(row): index for index, row in enumerate(metas)}
+                        sel = positions.get(session_key(m), 0)
+                        notice = f' Moved {link["name"]} under {name}'
+                except (SessionError, OSError) as exc:
+                    notice = str(exc)
+                continue
             elif k in (curses.KEY_ENTER, 10, 13, ord("n"), ord("f"), ord("b"), ord("s"), ord("m")):
                 actions = {ord("n"): "independent", ord("f"): "fork", ord("b"): "branch",
                            ord("s"): "subtree", ord("m"): "merge"}
