@@ -104,6 +104,12 @@ tab 1 and [Herdr's default shortcuts](https://herdr.dev/tui/docs/config-referenc
    Leave the merge tab open until the handover and Git checks finish.
    A busy or blocked parent must finish before it can receive a merge.
 
+The merge tab shows both session names, for example `Merge · to_mlir → main`.
+If the parent reopens there, the tab becomes `Claude · main` or `Codex · main`
+after the parent goes idle and the Git merge is verified. If the parent
+already has its own tab, it keeps its name and the separate workflow tab
+becomes `Merged · to_mlir → main`. The picker respects manual tab renames.
+
 `Ctrl+B` then `p` or `n` moves to the previous or next tab. Pressing `q`
 in the picker leaves agents running. The picker never closes your tabs.
 When an agent exits or you cancel, its tab returns to the shell. The `p`
@@ -206,9 +212,11 @@ parent and `→` to the first child. Use `↑` and `↓` to visit other branches
 ○ [Codex] Standalone session                         019c0ff3
 ```
 
-Lines show the session relationships recorded by this picker. A merged
-commit ID marks the last Git merge the picker verified. Independent
-sessions appear as open circles.
+Lines show the session relationships recorded by this picker. Merged
+branches remain visible. The ID after `merged` is the last child commit
+verified in the target history. The parent merge commit has its own ID.
+If you add more commits to the child, the marker still refers to the
+previously merged commit. Conversation-only merges have no Git marker.
 
 Press `d` in the tree to see which sessions share files. For example,
 `architecture-review` is a fork in the same worktree as `to-mlir`.
@@ -433,8 +441,11 @@ determines the receiving agent, regardless of the `a` setting.
 4. **Parent summary.** The parent records decisions, lessons learned, verified
    results, remaining risks and next steps in its reply. The conversations
    stay separate. The picker removes the temporary handover and excerpt
-   files when the parent exits. For Git merges, it checks the target history
-   and shows the last verified merged commit in the preview.
+   files when the parent exits or the prompt to an existing tab returns.
+   For Git merges, it checks the target history and shows the verified
+   commit in the tree and preview. In Herdr, a reopened parent can stay
+   open after it goes idle. Press `r` to refresh the picker. If Herdr cannot
+   report the agent state, the tool checks the merge when the agent exits.
 
 Git actions require clean checkouts. Commit changes in the child
 before merging. The picker checks both checkouts and stops if either tip

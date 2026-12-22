@@ -3,6 +3,7 @@ import curses
 import json
 import os
 import shlex
+import threading
 import uuid
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -30,6 +31,7 @@ class HerdrTests(base.SessionFixture):
         self.addCleanup(env.stop)
         self.panes = [pane(1)]
         self.calls = []
+        self.label = "custom"
 
         def cli(*args, **kwargs):
             self.calls.append(args)
@@ -38,6 +40,8 @@ class HerdrTests(base.SessionFixture):
             if args[:2] == ("tab", "create"):
                 self.panes.append(pane(2))
                 return dict(root_pane=self.panes[-1])
+            if args[:2] == ("tab", "get"):
+                return dict(tab=dict(label=self.label))
             return {}
 
         api = patch.object(sessions, "herdr", side_effect=cli)
@@ -275,6 +279,52 @@ class HerdrTests(base.SessionFixture):
         with self.assertRaises(sessions.SessionError):
             tabs.prompt_parent(self.parent, "task")
         self.assertTrue(all(c == ("pane", "list") for c in self.calls))
+
+    def test_merge_tab_names_follow_the_immediate_parent(self):
+        first = sessions.new_link(self.parent, "fork", "to_mlir")
+        sessions.save_link(first)
+        self.write_session(first["child"])
+        child = sessions.new_link(self.rows()[1], "independent", "review")
+        tabs = sessions.Herdr()
+        self.assertEqual(sessions.merge_label(first), "Merge · to_mlir → main")
+        tabs.dispatch("merge", dict(child["child"], link=child))
+        self.assertIn("Merge · review → to_mlir", self.calls[-3])
+        tabs.finish_merge_tab(child, resumed=True)
+        self.assertFalse(any(c[:2] == ("tab", "rename") for c in self.calls))
+        self.label = sessions.merge_label(child)
+        tabs.finish_merge_tab(child, resumed=False)
+        self.assertEqual(self.calls[-1], ("tab", "rename", tabs.tab, "Merged · review → to_mlir"))
+
+    def test_reopened_parent_keeps_merge_label_until_idle_and_verified(self):
+        link = sessions.new_link(self.parent, "fork", "to_mlir")
+        self.label = sessions.merge_label(link)
+        tabs = sessions.Herdr()
+        tabs.marker.parent.mkdir(parents=True)
+        tabs.MERGE_POLL_SECONDS = 0.01
+        plan = sessions.MergePlan("child-tip", "parent-tip", "git merge")
+        finished = threading.Event()
+        run = self.api.side_effect
+        states = iter(["working", "blocked", "idle", "idle"])
+
+        def inspect(*args, **kwargs):
+            if args[:2] == ("pane", "list"):
+                self.panes[0] = pane(1, self.parent, next(states, "idle"))
+            if args[:2] == ("tab", "rename"):
+                finished.set()
+            return run(*args, **kwargs)
+
+        def interactive(*args):
+            self.assertTrue(finished.wait(2))
+            self.assertEqual(self.calls[-1], ("tab", "rename", tabs.tab, "Claude · main"))
+
+        self.api.side_effect = inspect
+        with patch.object(sessions, "open_agent", interactive), \
+                patch.object(sessions, "verify_merge", side_effect=[sessions.SessionError("pending"), None]) as verify:
+            self.assertTrue(tabs.resume_for_merge(link, plan, "task", []))
+        self.assertEqual(verify.call_count, 2)
+        verify.assert_called_with(link, plan.tip)
+        self.assertEqual(sum(c[:2] == ("pane", "list") for c in self.calls), 5)
+        self.assertEqual(sum(c[:2] == ("tab", "rename") for c in self.calls), 1)
 
     def test_idle_parent_handover_lives_through_prompt(self):
         self.panes.append(pane(2, self.parent, "idle"))

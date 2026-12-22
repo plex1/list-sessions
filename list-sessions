@@ -56,6 +56,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unicodedata
 import uuid
@@ -1205,7 +1206,23 @@ def live_pane_key(pane):
     return reported
 
 
+def parent_name(link):
+    parent = link["parent"]
+    if session_key(parent) == session_key(link["main"]):
+        return "main"
+    source = load_links().get(parent["id"])
+    if source and session_key(source["child"]) == session_key(parent):
+        return source["name"]
+    return short_id(parent)
+
+
+def merge_label(link):
+    return f'Merge · {link["name"]} → {parent_name(link)}'
+
+
 class Herdr:
+    MERGE_POLL_SECONDS = 2
+
     def __init__(self, *, include_current=False):
         self.include_current = include_current
         self.panes = {}
@@ -1298,6 +1315,8 @@ class Herdr:
             raise SessionError("Invalid executable path for Herdr.")
         title = row.get("link", {}).get("name") or short_id(row)
         label = f"{AGENTS[owner(row)]} {title}" if action == "resume" else f"{action} · {title}"
+        if action == "merge":
+            label = merge_label(row["link"])
         created = herdr("tab", "create", "--workspace", self.workspace, "--cwd", os.getcwd(),
                         "--label", label, "--no-focus", "--env", f"CLAUDE_CONFIG_DIR={ROOT.parent}",
                         "--env", f"CODEX_HOME={CODEX_HOME}")
@@ -1338,13 +1357,68 @@ class Herdr:
         self.poll()
         pane = self.idle_parent(parent)
         if not pane:
-            self.track(parent, short_id(parent))
             return False
         self.focus(pane)
         # Keep the private handover alive through tool approvals and validation.
         herdr("agent", "prompt", pane["pane_id"], task, "--wait", "--until", "idle",
               "--until", "done", timeout=None)
         return True
+
+    def finish_merge_tab(self, link, *, resumed):
+        # Only change the tab we created, and respect a manual rename.
+        try:
+            label = merge_label(link)
+            if herdr("tab", "get", self.tab)["tab"]["label"] != label:
+                return
+            if resumed:
+                label = f'{AGENTS[owner(link["parent"])]} · {parent_name(link)}'
+            else:
+                label = "Merged" + label[len("Merge"):]
+            herdr("tab", "rename", self.tab, label)
+        except (SessionError, KeyError, TypeError) as exc:
+            print(f"Could not rename merge tab: {exc}", file=sys.stderr)
+
+    def resume_for_merge(self, link, plan, task, directories):
+        """The interactive CLI can stay open long after its merge turn ends."""
+        parent = link["parent"]
+        self.track(parent)
+        stop = threading.Event()
+        verified = threading.Event()
+
+        def watch():
+            busy = False
+            while not stop.wait(self.MERGE_POLL_SECONDS):
+                try:
+                    panes = herdr("pane", "list")["panes"]
+                    pane = next((p for p in panes if p["pane_id"] == self.pane), None)
+                    if not pane or pane["terminal_id"] != self.marker.name:
+                        return
+                    if not pane.get("agent"):
+                        continue
+                    if live_pane_key(pane) != session_key(parent):
+                        return
+                    status = pane.get("agent_status")
+                    busy = busy or status in ("working", "blocked")
+                    if status not in ("idle", "done") or (not plan.command and not busy):
+                        continue
+                    # A short Git turn can finish between polls. An idle
+                    # agent alone is never evidence that the merge happened.
+                    if plan.command:
+                        verify_merge(link, plan.tip)
+                    verified.set()
+                    self.finish_merge_tab(link, resumed=True)
+                    return
+                except (SessionError, OSError, KeyError, TypeError):
+                    continue  # The normal exit path checks again.
+
+        watcher = threading.Thread(target=watch, daemon=True)
+        watcher.start()
+        try:
+            open_agent(parent, task, directories)
+        finally:
+            stop.set()
+            watcher.join()
+        return verified.is_set()
 
 
 IDLE_SECONDS = 5
@@ -1652,6 +1726,14 @@ def child_handover(link, plan, worker=None):
     return agent_summary(child, task, temporary=worker is not None)
 
 
+def verify_merge(link, tip):
+    head = clean_head(link["repo"], link["target"])
+    if git(link["repo"], "merge-base", tip, head) != tip:
+        raise SessionError(f"Merge incomplete. {tip[:12]} is not in the target history.")
+    link["last_merge"] = tip
+    save_link(link)
+
+
 def merge_session(row, plan, worker=None):
     link = row["link"]
     parent, child = link["parent"], link["child"]
@@ -1707,17 +1789,20 @@ def merge_session(row, plan, worker=None):
         if command and link.get("detached_source"):
             directories.append(link["repo"])
         print("2/2  Opening the parent session for review and integration…", flush=True)
+        resumed = False
         if missing and not mixed:
             open_agent(dict(child, cwd=parent["cwd"]), task, directories, fork=True)
-        elif missing or not worker or not worker.prompt_parent(parent, task):
+        elif missing or not worker:
             open_agent(parent, task, directories, fresh=missing)
+        elif not worker.prompt_parent(parent, task):
+            resumed = True
+            if worker.resume_for_merge(link, plan, task, directories):
+                return  # Already verified while the parent was open.
     if command:
-        clean_head(link["repo"], link["target"])
-        if git(link["repo"], "merge-base", tip, "HEAD") != tip:
-            raise SessionError(f"Merge incomplete. {tip[:12]} is not in the target history.")
-        link["last_merge"] = tip
-        save_link(link)
+        verify_merge(link, tip)
         print(f'Verified {tip[:12]} is merged into {link["target"]}.')
+    if worker:
+        worker.finish_merge_tab(link, resumed=resumed)
 
 
 def session_action(action, row, worker=None):
