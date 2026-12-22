@@ -33,6 +33,8 @@ Press a to switch the child agent (Claude or Codex) for n, f, b or s.
 Cross-agent handovers require confirmation. Independent sessions skip this on creation.
 Enter resumes the original agent and m always returns to the recorded parent.
 For b and s, choose a repository or submodule before entering the name.
+Choose the worktree location with Enter (external), i (internal .worktrees/),
+c (custom parent directory) or q (cancel). The merge target stays separate.
 By default -i shows local sessions and their linked families. Inside Git,
 press u to include or hide sessions launched in parent directories that
 visited this checkout. For those sessions, branching defaults to this repo.
@@ -685,11 +687,71 @@ def worktree_directory(repo):
     outer = repo
     while True:
         parent = git(outer, "rev-parse", "--show-superproject-working-tree")
+        if not parent and (outer / ".git").is_file():
+            # A linked checkout in .worktrees/ or a custom subdirectory
+            # doesn't report its enclosing repository as a superproject.
+            try:
+                enclosing = Path(git(outer.parent, "rev-parse", "--show-toplevel")).resolve()
+                if enclosing in outer.parents:
+                    parent = enclosing
+            except SessionError:
+                pass
         if not parent:
             break
         outer = Path(parent).resolve()
     name = repo.name if outer == repo else f"{outer.name}.{repo.name}"
     return outer.parent / (name + ".sessions")
+
+
+def choose_worktree(repo, name):
+    external = worktree_directory(repo) / name
+    internal = repo / ".worktrees" / name
+    print("Where should the child agent work?")
+    print(f"  e  External (default)  {external}")
+    print(f"  i  Internal            {internal}")
+    print(f"  c  Custom directory    append /{name} to a directory you choose")
+    while True:
+        choice = input("Worktree location [E/i/c/q] ").strip().lower()
+        if choice in ("", "e", "1"):
+            return external
+        if choice in ("i", "2"):
+            return internal
+        if choice in ("c", "3"):
+            raw = input(f"Parent directory (relative to {repo} or absolute, blank cancels): ").strip()
+            if not raw or raw == "q":
+                return None
+            try:
+                return (repo / Path(raw).expanduser()).resolve() / name
+            except RuntimeError as exc:
+                raise SessionError(f"Cannot resolve directory {raw}") from exc
+        if choice == "q":
+            return None
+
+
+def worktree_exclusion(repo, worktree):
+    """Plan a local, literal ignore rule for this checkout only."""
+    if (".git" in worktree.parts or os.path.lexists(worktree)
+            or any(p.is_symlink() or (p.exists() and not p.is_dir()) for p in worktree.parents)):
+        raise SessionError(f"Worktree path unavailable: {worktree}")
+    if repo not in worktree.parents:
+        return None
+    for directory in worktree.parents:
+        if directory == repo:
+            break
+        if (directory / ".git").exists():
+            raise SessionError("Choose a location outside other nested Git checkouts.")
+    relative = worktree.relative_to(repo).as_posix() + "/"
+    check = ["git", "-C", str(repo), "check-ignore", "--no-index", "-q", "--", relative]
+    status = subprocess.run(check).returncode
+    if status == 0:
+        return None
+    if status != 1:
+        raise SessionError(f"Cannot check Git ignore rules for {worktree}.")
+    exclude = repo / git(repo, "rev-parse", "--git-path", "info/exclude")
+    if exclude.is_symlink() or exclude.parent.is_symlink() or (exclude.exists() and not exclude.is_file()):
+        raise SessionError(f"Unsafe Git exclude path: {exclude}")
+    rule = "/" + re.sub(r"([\\*?\[])", r"\\\1", relative)
+    return dict(path=str(exclude), rule=rule, check=check)
 
 
 def branch_conflict(repo, name, planned=()):
@@ -731,7 +793,7 @@ def choose_integration(repo, head, child_branch):
         return name
 
 
-def new_link(row, kind, name, prefix="", directory=None, *, choose_target=None):
+def new_link(row, kind, name, prefix="", directory=None, *, choose_target=None, choose_location=None):
     cwd = row.get("cwd")
     if not cwd or not Path(cwd).is_dir() or encode(cwd) != row["project"]:
         raise SessionError("Cannot verify the session launch directory.")
@@ -756,12 +818,17 @@ def new_link(row, kind, name, prefix="", directory=None, *, choose_target=None):
     head = clean_head(repo, target, allow_detached=True)
     branch = "sessions/" + name
     git(repo, "check-ref-format", "--branch", branch)
-    worktree = worktree_directory(repo) / name
-    if worktree.parent.is_symlink() or os.path.lexists(worktree):
-        raise SessionError(f"Worktree path unavailable: {worktree}")
     conflict = branch_conflict(repo, branch)
     if conflict:
         raise SessionError(f"Branch {branch} conflicts with existing branch {conflict}.")
+    worktree = choose_location(repo, name) if choose_location else worktree_directory(repo) / name
+    if worktree is None:
+        return None
+    if any(ord(c) < 32 for c in str(worktree)):
+        raise SessionError("Worktree paths cannot contain control characters.")
+    exclusion = worktree_exclusion(repo, worktree)
+    if exclusion:
+        link["exclusion"] = exclusion
     subdir = directory.relative_to(repo)
     merge_repo = repo
     if not target and choose_target:
@@ -775,7 +842,7 @@ def new_link(row, kind, name, prefix="", directory=None, *, choose_target=None):
         session = parent["id"] if owner(parent) == "codex" else short_id(parent)
         key = f'{session}-{head[:12]}'
         target = "session-bases/" + key
-        merge_repo = worktree.parent / (".base-" + key)
+        merge_repo = worktree_directory(repo) / (".base-" + key)
         link.update(detached_source=str(repo), source_head=head)
         if os.path.lexists(merge_repo) or git(repo, "branch", "--list", target):
             if merge_repo.is_symlink() or not merge_repo.is_dir():
@@ -823,6 +890,22 @@ def setup_commands(link):
     else:
         commands.append([*git_cmd, "worktree", "add", "-b", branch, dest, link["head"]])
     return commands
+
+
+def setup_script(link):
+    """Show both agents and the user the exact same setup steps."""
+    lines = []
+    exclusion = link.get("exclusion")
+    if exclusion:
+        path = Path(exclusion["path"])
+        lines.extend([
+            shlex.join(["mkdir", "-p", str(path.parent)]),
+            "test ! -L " + shlex.quote(str(path.parent)),
+            "test ! -L " + shlex.quote(str(path)),
+            shlex.join(["printf", r"\n%s\n", exclusion["rule"]]) + " >> " + shlex.quote(str(path)),
+            shlex.join(exclusion["check"]),
+        ])
+    return lines + [shlex.join(args) for args in setup_commands(link)]
 
 
 def claude(cwd, *args, batch=False, capture=False, prompt=None):
@@ -965,7 +1048,10 @@ def setup_worktree(link):
     branch = "" if detached else link["target"]
     if clean_head(start, branch, allow_detached=detached) != link["head"]:
         raise SessionError("Parent HEAD changed. Start again.")
-    commands = [shlex.join(args) for args in setup_commands(link)]
+    source = Path(link.get("detached_source", repo))
+    if worktree_exclusion(source, Path(link["worktree"])) != link.get("exclusion"):
+        raise SessionError("Worktree ignore rules changed. Start again.")
+    commands = setup_script(link)
     with tempfile.TemporaryDirectory(prefix="list-sessions-") as tmp:
         helper = Path(tmp).resolve() / "setup"
         if not re.fullmatch(r"[a-zA-Z0-9_./-]+", str(helper)):
@@ -983,7 +1069,8 @@ def setup_worktree(link):
             # displayed helper, never a command taken from the model's response.
             _, decision = codex_turn(start, (
                 "Review this user-confirmed local Git worktree setup. It must only create "
-                "the listed branches and worktrees, optionally switching a detached checkout "
+                "the listed branches and worktrees, optionally adding the shown local Git "
+                "info/exclude rule for the child directory, switching a detached checkout "
                 "to a new branch at the same commit, or splitting and rejoining a subtree. "
                 "Do not run any commands. Reply with exactly APPROVE if safe, otherwise STOP.\n"
                 + "\n".join(commands)), temporary=True)
@@ -1012,6 +1099,7 @@ def setup_worktree(link):
             or not Path(link["child"]["cwd"]).is_dir()):
         raise SessionError("The worktree does not match the selected source.")
     git(repo, "merge-base", "--is-ancestor", base, "HEAD")
+    link.pop("exclusion", None)
     link["base"] = base
 
 
@@ -1683,7 +1771,8 @@ def session_action(action, row, worker=None):
         prefix = input(f"Tracked directory relative to {repo} (blank cancels): ").strip()
         if not prefix:
             return
-    link = new_link(row, action, name, prefix, directory, choose_target=choose_integration)
+    link = new_link(row, action, name, prefix, directory, choose_target=choose_integration,
+                    choose_location=choose_worktree)
     if link is None:
         return
     destination = AGENTS[owner(link["child"])]
@@ -1706,8 +1795,10 @@ def session_action(action, row, worker=None):
             print(f'Leave detached checkout {link["detached_source"]} at {link["source_head"][:12]}.')
             print(f'{operation} a separate integration worktree for merges.')
         print(f'From {link["target"]} at {link["head"][:12]} in {link["repo"]}')
-        for cmd in setup_commands(link):
-            print(shlex.join(cmd))
+        if link.get("exclusion"):
+            print("Ignore the child directory locally in Git info/exclude. Tracked files stay unchanged.")
+        for command in setup_script(link):
+            print(command)
         if prefix:
             print("--rejoin can add a history-only commit to the parent branch.")
     if input(f"Start {destination} workflow? [y/N] ").strip().lower() != "y":

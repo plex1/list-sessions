@@ -488,14 +488,80 @@ class GitTests(GitFixture):
         cwd = self.repo / "src"
         row = dict(self.parent, cwd=str(cwd), project=sessions.encode(cwd))
         self.write_session(row)
-        with patch("builtins.input", side_effect=["", "feature", "y"]) as prompts, \
+        with patch("builtins.input", side_effect=["", "feature", "", "y"]) as prompts, \
                 patch.object(sessions, "claude", self.agent), patch.object(sessions, "launch_fork") as launch:
             sessions.session_action("branch", row)
         self.assertIn("Repository", prompts.call_args_list[0].args[0])
         self.assertIn("branch name", prompts.call_args_list[1].args[0])
+        self.assertIn("Worktree location", prompts.call_args_list[2].args[0])
         link = launch.call_args.args[0]
         self.assertEqual(link["repo"], str(self.repo))
+        self.assertEqual(Path(link["worktree"]), sessions.worktree_directory(self.repo) / "feature")
         self.assertEqual(Path(link["child"]["cwd"]), Path(link["worktree"]) / "src")
+
+    def test_internal_branch_in_submodule_merges_back_to_original(self):
+        outer, source = self.detached_submodule()
+        parent = self.session_visiting(source)
+        with patch("builtins.input", side_effect=["", "translator", "i", "", "", "y"]), \
+                patch.object(sessions, "claude", self.agent), patch.object(sessions, "launch_fork") as launch:
+            sessions.session_action("branch", parent)
+        link = launch.call_args.args[0]
+        child = source / ".worktrees/translator"
+        self.assertEqual(link["child"]["cwd"], str(child))
+        self.assertEqual(link["repo"], str(source))
+        self.assertEqual(link["target"], "sessions/main")
+        self.assertNotIn(outer, sessions.worktree_directory(child).parents)
+        self.assertEqual(sessions.git(outer, "status", "--porcelain"), "")
+        self.write_session(link["child"])
+        (child / "readme").write_text("new\n")
+        sessions.git(child, "commit", "-qam", "implement")
+        with patch.object(sessions, "claude", self.agent):
+            sessions.merge_session(self.rows(parent)[1], sessions.merge_plan(link))
+        self.assertEqual((source / "readme").read_text(), "new\n")
+        self.assertEqual(sessions.git(source, "status", "--porcelain"), "")
+        self.assertFalse((source / ".gitignore").exists())
+
+    def test_internal_subtree_reuses_separate_external_merge_target(self):
+        sessions.git(self.repo, "checkout", "--detach")
+        first = self.create(self.parent, "branch", "first")
+        with patch("builtins.input", side_effect=["", "library", "src/lib", "i", "s", "y"]), \
+                patch.object(sessions, "claude", self.agent), patch.object(sessions, "launch_fork") as launch:
+            sessions.session_action("subtree", self.parent)
+        link = launch.call_args.args[0]
+        self.assertEqual(link["repo"], first["repo"])
+        self.assertTrue((self.repo / ".worktrees/library/code").is_file())
+        self.assertEqual(sessions.git(self.repo, "status", "--porcelain"), "")
+
+    def test_custom_worktree_parents_and_literal_exclusions(self):
+        for name, directory in [("external", "../custom folder"), ("internal", "local [a]*? 'dir")]:
+            with patch("builtins.input", side_effect=["", name, "c", directory, "y"]), \
+                    patch.object(sessions, "claude", self.agent), patch.object(sessions, "launch_fork") as launch:
+                sessions.session_action("branch", self.parent)
+            link = launch.call_args.args[0]
+            self.assertEqual(Path(link["worktree"]), (self.repo / directory / name).resolve())
+            self.assertEqual(link["repo"], str(self.repo))
+            self.assertEqual(sessions.git(self.repo, "status", "--porcelain"), "")
+        self.assertEqual(sessions.git(self.repo, "check-ignore", "--", directory + "/internal/"), directory + "/internal/")
+        (self.repo / directory / "other").touch()
+        self.assertIn("other", sessions.git(self.repo, "status", "--porcelain", "-uall"))
+
+    def test_worktree_cancel_and_unsafe_locations_leave_git_untouched(self):
+        exclude = self.repo / ".git/info/exclude"
+        with exclude.open("a") as rules:
+            rules.write("\n/.worktrees\n")
+        before = exclude.read_bytes()
+        with patch.object(sessions, "claude") as agent:
+            for answers in (["q"], ["c", ""], ["c", "q"], ["i", "n"]):
+                with patch("builtins.input", side_effect=["", "feature", *answers]):
+                    sessions.session_action("branch", self.parent)
+            (self.repo / ".worktrees").symlink_to(self.repo.parent)
+            for answers in (["i"], ["c", ".git"], ["c", "."], ["c", "readme"]):
+                with patch("builtins.input", side_effect=["", "readme", *answers]), \
+                        self.assertRaisesRegex(sessions.SessionError, "Worktree path unavailable"):
+                    sessions.session_action("branch", self.parent)
+            agent.assert_not_called()
+        self.assertEqual(before, exclude.read_bytes())
+        self.assertEqual(sessions.load_links(), {})
 
     def test_choose_submodule_from_repository_session(self):
         outer, source = self.detached_submodule()
@@ -506,7 +572,7 @@ class GitTests(GitFixture):
         for choice, expected in [("", outer), ("1", outer), ("2", source), ("deps/lib", source)]:
             with self.subTest(choice=choice), patch("builtins.input", return_value=choice):
                 self.assertEqual(sessions.branch_directory(row), expected)
-        with patch("builtins.input", side_effect=["2", "logic", "src/lib", "s", "y"]), \
+        with patch("builtins.input", side_effect=["2", "logic", "src/lib", "", "s", "y"]), \
                 patch.object(sessions, "claude", self.agent), patch.object(sessions, "launch_fork") as launch:
             sessions.session_action("subtree", row)
         link = launch.call_args.args[0]
@@ -536,7 +602,7 @@ class GitTests(GitFixture):
                       cwds=[str(workspace), str(source)])
         self.write_session(parent)
 
-        with patch("builtins.input", side_effect=["", "to-mlir", "s", "y"]), \
+        with patch("builtins.input", side_effect=["", "to-mlir", "", "s", "y"]), \
                 patch.object(sessions, "claude", self.agent), patch.object(sessions, "launch_fork") as launch:
             sessions.session_action("branch", parent)
         link = launch.call_args.args[0]
@@ -573,7 +639,7 @@ class GitTests(GitFixture):
         outer, source = self.detached_submodule()
         parent = self.session_visiting(source)
         head = sessions.git(source, "rev-parse", "HEAD")
-        with patch("builtins.input", side_effect=["", "read_fix", "", "", "y"]), \
+        with patch("builtins.input", side_effect=["", "read_fix", "", "", "", "y"]), \
                 patch.object(sessions, "claude", self.agent), patch.object(sessions, "launch_fork") as launch:
             sessions.session_action("branch", parent)
         link = launch.call_args.args[0]
@@ -598,7 +664,7 @@ class GitTests(GitFixture):
 
     def test_detached_custom_target_for_subtree(self):
         sessions.git(self.repo, "checkout", "--detach")
-        with patch("builtins.input", side_effect=["", "library", "src/lib", "y", "dev/local", "y"]), \
+        with patch("builtins.input", side_effect=["", "library", "src/lib", "", "y", "dev/local", "y"]), \
                 patch.object(sessions, "claude", self.agent), patch.object(sessions, "launch_fork") as launch:
             sessions.session_action("subtree", self.parent)
         link = launch.call_args.args[0]
@@ -616,7 +682,7 @@ class GitTests(GitFixture):
         head = sessions.git(self.repo, "rev-parse", "HEAD")
         for answers in (["q"], ["y", "q"], ["", "", "n"], ["y", "main", "q"],
                         ["y", "sessions/feature", "q"], ["y", "invalid..ref", "q"]):
-            with self.subTest(answers=answers), patch("builtins.input", side_effect=["", "feature", *answers]), \
+            with self.subTest(answers=answers), patch("builtins.input", side_effect=["", "feature", "", *answers]), \
                     patch.object(sessions, "claude") as agent:
                 sessions.session_action("branch", self.parent)
                 agent.assert_not_called()
@@ -628,7 +694,7 @@ class GitTests(GitFixture):
     def test_existing_isolated_target_survives_later_in_place_setup(self):
         sessions.git(self.repo, "checkout", "--detach")
         old = self.create(self.parent, "branch", "old")
-        with patch("builtins.input", side_effect=["", "another", "y", "", "y"]), \
+        with patch("builtins.input", side_effect=["", "another", "", "y", "", "y"]), \
                 patch.object(sessions, "claude", self.agent), patch.object(sessions, "launch_fork"):
             sessions.session_action("branch", self.parent)
         saved = sessions.load_links()[old["child"]["id"]]

@@ -275,8 +275,24 @@ class MixedGitTests(base.GitFixture):
         self.assertNotEqual(a["target"], b["target"])
         self.assertNotEqual(a["repo"], b["repo"])
 
+    def test_codex_reviews_local_exclusion_before_internal_setup(self):
+        parent = write_codex(self.repo)
+        exclude = self.repo / ".git/info/exclude"
+        before = exclude.read_bytes()
+        with patch("builtins.input", return_value="i"):
+            link = sessions.new_link(parent, "branch", "one", choose_location=sessions.choose_worktree)
+        with patch.object(sessions, "codex_turn", return_value=("temporary", "STOP")) as reviewer, \
+                self.assertRaisesRegex(sessions.SessionError, "did not approve"):
+            sessions.setup_worktree(link)
+        self.assertIn("/.worktrees/one/", reviewer.call_args.args[1])
+        self.assertEqual(exclude.read_bytes(), before)
+        with patch.object(sessions, "codex_turn", return_value=("temporary", "APPROVE")):
+            sessions.setup_worktree(link)
+        self.assertIn("/.worktrees/one/", exclude.read_text())
+        self.assertEqual(sessions.git(self.repo, "status", "--porcelain"), "")
+
     def test_declining_preview_skips_worktree(self):
-        with patch("builtins.input", side_effect=["", "not-created", "y", ""]), \
+        with patch("builtins.input", side_effect=["", "not-created", "", "y", ""]), \
                 patch.object(sessions, "claude", return_value=base.CHILD_RESULT), \
                 patch.object(sessions, "setup_worktree") as setup, \
                 patch.object(sessions, "codex_turn") as turn:
@@ -287,7 +303,7 @@ class MixedGitTests(base.GitFixture):
 
     def exercise(self, source, target, kind):
         parent = write_codex(self.repo) if source == "codex" else self.parent
-        args = ["", "translation"] + (["src/lib"] if kind == "subtree" else []) + ["y", "y"]
+        args = ["", "translation"] + (["src/lib"] if kind == "subtree" else []) + ["", "y", "y"]
         active = {}
         transfer = "handover text agreed for transfer"
         def codex(cwd, prompt, *, fork=None, temporary=False):

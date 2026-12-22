@@ -93,8 +93,8 @@ tab 1 and [Herdr's default shortcuts](https://herdr.dev/tui/docs/config-referenc
 2. Press `Ctrl+B`, release it, then press `1` to return to the picker.
    Use the picker's actual tab number if it isn't the first tab.
 3. Press `a` if you want to switch agents, then `b`. Choose the repository,
-   name the branch and confirm the plan in the new tab. The same pattern
-   works with `f`, `n` and `s`.
+   name the branch, choose a worktree location and confirm in the new tab.
+   The picker also opens a new tab for `f`, `n` and `s`.
 4. Switch back to the picker while the agent works. The list and tree
    refresh about every three seconds. Press `r` to refresh immediately.
    The picker keeps your selection and tree settings.
@@ -188,7 +188,7 @@ projects.
 
 Select the workspace session and press `b` or `s`. The repository prompt
 defaults to the checkout where you ran the picker. Press Enter to accept it,
-then name the branch and review the plan. The original workspace session
+then name the branch, choose a location and review the plan. The original workspace session
 remains the parent. Pressing Enter on that session in the picker still
 resumes the agent in its original launch directory.
 
@@ -318,16 +318,45 @@ nested submodules. It leaves uninitialized submodules untouched. If you
 choose the current repository, a session launched in a subdirectory opens
 in the same relative location in the new worktree.
 
+#### Choose the worktree location
+
+For `b` and `s`, the picker shows the proposed paths after you enter the
+name and, for a subtree, the tracked directory. For example, branching
+from `/work/rtlscout/deps/spire-hdl` with the name `to-mlir` gives you these options.
+
+| Key | Child worktree |
+| --- | --- |
+| Enter or `e` | External, at `/work/rtlscout.spire-hdl.sessions/to-mlir`. This keeps the worktree outside the enclosing project. |
+| `i` | Internal, at `/work/rtlscout/deps/spire-hdl/.worktrees/to-mlir`. |
+| `c` | Custom parent directory. Entering `/scratch/dev` creates `/scratch/dev/to-mlir`. Relative paths start at the selected repository root. |
+| `q` | Cancel before setup. |
+
+For a location inside the selected checkout, the setup helper adds a local
+Git `info/exclude` rule for the child directory if needed. It leaves tracked
+`.gitignore` files alone. Recursive builds and searches may still visit the
+child directory. Choose external if that could cause duplicate inputs.
+
+This choice controls where the child works. The parent checkout and merge
+target stay the same. A separate integration worktree for a detached HEAD
+always uses the external location. Existing worktrees stay where they are.
+
+**VS Code Source Control.** Open the individual worktree folder, such as
+`to-mlir`, with **Git: Open Repository**. The enclosing `.sessions` directory
+only groups worktrees. For a worktree inside your workspace, you can also
+add its workspace-relative path to `git.scanRepositories` in the workspace
+settings. To discover all linked worktrees of open repositories, enable
+`git.detectWorktrees` in VS Code. See the [Git extension's discovery logic](https://github.com/microsoft/vscode/blob/main/extensions/git/src/model.ts).
+
 #### Example
 
 1. In a clean repository, select your current session and press `s`. Press Enter
    to keep the repository. Enter `parser` as the name and `src/parser` as the
-   repository-relative directory.
+   repository-relative directory. Press Enter for an external worktree.
    Review the commands and confirm with `y`.
 2. Claude opens a fork on `sessions/parser`. The worktree root contains the
    contents of `src/parser`. Ask Claude to make, test and commit the change.
 3. To try a variation, return to the picker, highlight `parser` and press `b`.
-   Accept the current repository and name the branch `fast-path`. Its context
+   Accept the current repository, name the branch `fast-path` and choose a location. Its context
    includes the parser conversation and the main session ID and transcript path.
 4. Select `fast-path` and press `m` to merge into `parser`. Then select
    `parser` and press `m` to integrate the result under `src/parser` in the
@@ -343,7 +372,8 @@ use the existing conversation as the parent.
 2. If the launch directory is outside Git, the picker lists recently visited
    repositories under it. Choose a number or type a workspace-relative path
    such as `rtlscout/deps/spire-hdl`. Enter accepts the first entry when shown.
-3. Name the child branch `to-mlir`. If Git is on a named branch, that
+3. Name the child branch `to-mlir` and choose a worktree location.
+   If Git is on a named branch, that
    branch receives merges. For a **detached HEAD**, choose the destination
    as described below. This choice applies to both `b` and `s`.
 4. Check the source commit, merge folder and worktree locations, then confirm
@@ -363,7 +393,7 @@ that checkout. For a submodule, the enclosing repository can then show a
 modified submodule. The picker leaves that pointer unstaged. A subtree
 split with `--rejoin` can advance the integration branch during setup.
 
-The child still gets its own worktree outside the enclosing repository.
+The child still gets its own worktree at the chosen location.
 Existing sessions keep their saved merge destinations. Check **Merge into**
 and **Merge folder** before pressing `m`.
 
@@ -374,8 +404,8 @@ Claude agent runs a temporary helper containing the displayed Git commands.
 With a Codex parent, a read-only Codex agent reviews those commands. Only
 after an explicit `APPROVE` does the picker run the fixed helper locally.
 
-The helper creates `sessions/<name>` in a sibling worktree at
-`<repo>.sessions/<name>`. Subtrees use `git subtree split --rejoin`, which
+The helper creates `sessions/<name>` in the selected worktree.
+Subtrees use `git subtree split --rejoin`, which
 can add a history-only commit to the parent branch. The picker checks the
 resulting branch, file tree and ancestry before opening the new session.
 
@@ -454,7 +484,8 @@ Use `b` when you need a separate checkout.
    Claude development session, or press `u` to include sessions from parent
    directories that visited this checkout. Use `-ai` to search all projects.
 2. Press `a` until the footer shows `child [Codex]`, then `b`. Choose
-   `spire-hdl` as the repository and name the branch `to-mlir`. If detached,
+   `spire-hdl` as the repository and name the branch `to-mlir`. Press Enter
+   for an external worktree or `i` for an internal one. If detached,
    press Enter twice to receive merges on `sessions/main` in `spire-hdl`.
    Confirm the plan and review the handover. Approve sharing to create the worktree
    and open Codex there. Ask Codex to implement, test and commit the translator.
@@ -520,7 +551,7 @@ needs files elsewhere in the repository, use a full branch with `b`.
 ```
 
 1. Press `s` on main, accept the repository and name the session `evaluator`.
-   Enter `src/evaluator` as the tracked directory. Its contents become the
+   Enter `src/evaluator` as the tracked directory and choose a location. Its contents become the
    new worktree root.
 2. Select **evaluator** and press `b` for each tool integration. Both children
    inherit the evaluator conversation and a reference to the main session.
