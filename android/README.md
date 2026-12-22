@@ -30,11 +30,22 @@ printf '%s\n' '{"op":"workspaces"}' | ssh user@host '~/.local/bin/list-sessions-
 
 ### Reach the computer from Tailscale
 
-If SSH already works on your phone, use that hostname and port. An HTTPS
-address that only serves Collie will need a separate SSH route. A private
-[Tailscale Serve TCP forward](https://tailscale.com/docs/reference/tailscale-cli/serve)
-is one option when the computer runs Tailscale in userspace.
+Turn on Tailscale on the phone and try `user@computer:22` first. Use the
+computer's Tailscale DNS name or IP address. If Collie runs on that computer,
+you can reuse its hostname without the `https://` prefix or URL path.
+Collie and Sessions can use different ports over the same Tailscale connection.
 
+Even in userspace mode, [Tailscale can forward incoming TCP to the same
+local port](https://github.com/tailscale/tailscale/blob/v1.104.1/wgengine/netstack/netstack.go#L1675-L1679).
+`tailscale serve status` lists explicit mappings. A missing entry for SSH
+doesn't mean port 22 is unavailable. If a fingerprint or login prompt
+appears, the phone has reached SSH. If the connection times out, check the
+tailnet access policy and SSH listener first.
+
+#### Optional alternate port
+
+If you specifically need a different port, you can use a private
+[Tailscale Serve TCP forward](https://tailscale.com/docs/reference/tailscale-cli/serve).
 Only enable this if other devices permitted by your tailnet policy should be
 able to reach the computer's SSH login. Review the policy first. Forwarding
 to localhost also affects how sshd sees the connection's source address.
