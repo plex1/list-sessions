@@ -2,7 +2,6 @@ package dev.plex1.sessions;
 
 import android.app.*;
 import android.content.*;
-import android.graphics.Typeface;
 import android.os.*;
 import android.text.InputType;
 import android.view.*;
@@ -18,13 +17,14 @@ public class MainActivity extends Ui {
     SharedPreferences prefs;
     Connection connection;
     String workspace="", address="", current="login", lastPage="tabs", query="", folder="";
-    boolean active, busy, polling, history, autoFollow=true;
+    boolean active, busy, polling;
+    SessionReader reader;
     int screen;
     JSONArray spaces=new JSONArray(), tabs=new JSONArray(), rows=new JSONArray();
     JSONObject pane;
     ScrollView viewport;
     LinearLayout list;
-    TextView console, state, caption, terminalTitle;
+    TextView state, caption, terminalTitle;
     EditText composer;
     final Map<String,String> drafts=new HashMap<>();
     final Runnable tick=new Runnable() {
@@ -62,12 +62,12 @@ public class MainActivity extends Ui {
     void clear(String name) {
         screen++;
         if(composer!=null && pane!=null)drafts.put(pane.optString("terminal"),composer.getText().toString());
-        composer=null;sessionBadges.clear();
+        composer=null;reader=null;sessionBadges.clear();
         hideKeyboard(); current=name; page.removeAllViews();
     }
     void login(String error){
         disconnect();clear("login");
-        rows=new JSONArray();tabs=new JSONArray();drafts.clear();pane=null;console=null;list=null;viewport=null;
+        rows=new JSONArray();tabs=new JSONArray();drafts.clear();pane=null;list=null;viewport=null;
         LinearLayout form=box(false);pad(form,24,24);page.addView(scroll(form),size(-1,-1));
         gap(form,22);
         LinearLayout brand=box(true);
@@ -288,7 +288,7 @@ public class MainActivity extends Ui {
         clear("terminal"); terminalName=title;
         String nextWorkspace=target.optString("workspace",workspace);
         if(!nextWorkspace.equals(workspace)){workspace=nextWorkspace;tabs=new JSONArray();}
-        pane=target; history=false;autoFollow=true;
+        pane=target;
         LinearLayout bar=box(true);pad(bar,6,6);
         bar.addView(button("‹ Tabs",GREEN,BG,this::home));
         LinearLayout heading=box(false);terminalTitle=clip(label(title,16,TEXT,true));heading.addView(terminalTitle);
@@ -296,16 +296,6 @@ public class MainActivity extends Ui {
         bar.addView(heading,flex());
         bar.addView(button("Switch",GREEN,BG,this::switchTab));
         bar.addView(button("•••",TEXT,CARD,this::paneMenu));page.addView(bar);
-        console=label("",13,TEXT,false);console.setTypeface(Typeface.MONOSPACE);
-        console.setTextIsSelectable(true);console.setGravity(Gravity.TOP);console.setLineSpacing(dp(2),1);
-        pad(console,10,12);
-        viewport=new ScrollView(this);viewport.setBackgroundColor(DARK);viewport.addView(console,size(-1,-2));
-        viewport.setOnTouchListener((v,event)->{
-            if(event.getActionMasked()==MotionEvent.ACTION_DOWN)autoFollow=false;
-            if(event.getActionMasked()==MotionEvent.ACTION_UP)autoFollow=!v.canScrollVertically(1);
-            return false;
-        });
-        page.addView(viewport,fill());
         HorizontalScrollView hs=new HorizontalScrollView(this);
         hs.setHorizontalScrollBarEnabled(false);LinearLayout strip=box(true);pad(strip,6,5);
         String[] names={"Enter","↑","↓","←","→","Esc","Tab","⌫","Space","Ctrl+C","Ctrl+D","PgUp","PgDn","t","d","P","b","f","n","s","m","a","u","r","q","y"};
@@ -318,7 +308,7 @@ public class MainActivity extends Ui {
             });
             b.setMinWidth(dp(46));strip.addView(b);gap(strip,5);
         }
-        hs.addView(strip);page.addView(hs);
+        hs.addView(strip);reader=new SessionReader(this,hs);
         LinearLayout compose=box(true);pad(compose,8,7);
         composer=field("Message or input",drafts.getOrDefault(pane.optString("terminal"),""));
         composer.setSingleLine(false);composer.setMaxLines(5);composer.setHorizontallyScrolling(false);
@@ -339,19 +329,16 @@ public class MainActivity extends Ui {
         return req;
     }
     void read(){
-        boolean showHistory=history;
-        poll(terminalRequest("read","history",showHistory),r->{
+        String mode=reader.requested;
+        poll(terminalRequest("read","view",mode,"version",reader.version,"history",mode.equals("history")),r->{
+            if(!mode.equals(reader.requested)){read();return;}
             pane=r.optJSONObject("pane");
             if(!r.optString("name").isEmpty()){
                 terminalName=r.optString("name");terminalTitle.setText(terminalName);
             }
-            String text=r.optString("text");
-            if(!text.contentEquals(console.getText())){
-                console.setText(text);
-                if(autoFollow)viewport.post(()->{if(current.equals("terminal") && autoFollow)viewport.fullScroll(View.FOCUS_DOWN);});
-            }
+            reader.display(r,mode);
             String st=status(pane);
-            state.setText("●  "+st+"   "+pane.optString("id")+(showHistory?"   history":""));
+            state.setText("●  "+st+"   "+pane.optString("id"));
             state.setTextColor(tint(st));
         });
     }
@@ -360,7 +347,7 @@ public class MainActivity extends Ui {
         call(terminalRequest("key","key",key),r->afterInput());
     }
     void afterInput(){
-        autoFollow=true;
+        reader.jump();
         int token=screen;
         handler.postDelayed(()->{if(active && token==screen && !busy)read();},320);
     }
@@ -370,6 +357,7 @@ public class MainActivity extends Ui {
         JSONObject q=terminalRequest("send","text",text,"paste",paste);
         call(q,r->{
             if(composer.getText().toString().equals(text))composer.setText("");
+            if(paste)reader.select("live");
             afterInput();
         });
     }
@@ -390,10 +378,10 @@ public class MainActivity extends Ui {
         });
     }
     void paneMenu(){
-        options(terminalName,new String[]{history?"Show live screen":"Show recent history","Jump to latest",
+        options(terminalName,new String[]{"Show live screen","Jump to latest",
                 "Rename tab","Split into two panes","Show on desktop","Close this pane"},i->{
-            if(i==0){history=!history;autoFollow=true;read();}
-            if(i==1){autoFollow=true;viewport.fullScroll(View.FOCUS_DOWN);}
+            if(i==0)reader.select("live");
+            if(i==1)reader.jump();
             if(i==2)ask("Rename tab","Label",terminalName,name->call(terminalRequest("rename","label",name),r->terminal(pane,name)));
             if(i==3)call(terminalRequest("split"),p->terminal(p,terminalName));
             if(i==4)call(terminalRequest("focus"),r->toast("Focused on desktop"));

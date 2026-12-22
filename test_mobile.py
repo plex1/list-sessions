@@ -38,6 +38,8 @@ class MobileTests(SessionFixture):
             return dict(workspaces=[dict(workspace_id="w1", tab_count=1, label="Dev", focused=True)])
         if args[:2] == ("tab", "list"):
             return dict(tabs=[dict(tab_id="w1:t1", number=1, label="Main")])
+        if args[:2] == ("tab", "get"):
+            return dict(tab=dict(label="Main"))
         if args[:2] == ("pane", "get"):
             return dict(pane=self.panes[0])
         if args[:2] == ("pane", "list"):
@@ -49,6 +51,83 @@ class MobileTests(SessionFixture):
 
     def ask(self, op, **kw):
         return self.bridge.request(dict(workspace="w1", op=op, **kw))
+
+    def read(self, **kw):
+        return self.ask("read", pane="w1:p1", terminal="term_1", **kw)
+
+    def test_chat_incremental_claude_and_private_content(self):
+        initial = self.read(view="auto", session="ignore-client-id")
+        self.assertEqual(initial["messages"], [dict(role="user", text="review changes"),
+                                                dict(role="assistant", text="tests passed")])
+        path = self.marker_dir / self.parent["project"] / (self.parent["id"] + ".jsonl")
+        answer = "## Results\n\n```python\n    print(1)\n```"
+        with path.open("a") as stream:
+            print(json.dumps(dict(type="user", isMeta=True, message=dict(content="private"))), file=stream)
+            stream.write(json.dumps(dict(type="assistant", message=dict(content=answer))))
+        self.assertNotIn("messages", self.read(view="chat", version=initial["version"]))
+        with path.open("a") as stream:
+            stream.write("\n")
+        updated = self.read(view="chat", version=initial["version"])
+        self.assertEqual(updated["messages"], initial["messages"] + [dict(role="assistant", text=answer)])
+        path.write_text(json.dumps(dict(type="user", message=dict(content="new"))) + "\n")
+        self.assertEqual(self.read(view="chat")["messages"], [dict(role="user", text="new")])
+
+    def test_codex_chat_and_event_fallback(self):
+        ref = dict(self.parent, agent="codex")
+        self.panes[0] = pane(1, ref, "working")
+        path = self.repo.parent / "codex/sessions" / ("rollout-" + ref["id"] + ".jsonl")
+        path.parent.mkdir(parents=True)
+        def record(kind, **data):
+            with path.open("a") as stream:
+                print(json.dumps(dict(type=kind, payload=data)), file=stream)
+        with patch.object(s, "CODEX_HOME", self.repo.parent / "codex"):
+            record("event_msg", type="agent_message", message="reply")
+            self.assertEqual(self.read(view="auto")["messages"], [dict(role="assistant", text="reply")])
+            record("response_item", type="message", role="developer", content="private")
+            record("response_item", type="reasoning", content="private")
+            record("response_item", type="message", role="user", content="<environment_context>...")
+            record("response_item", type="message", role="user", content="show tests")
+            record("response_item", type="message", role="assistant",
+                   content=[dict(type="output_text", text="reply"), dict(type="other", text="private")])
+            self.assertEqual(self.read(view="auto")["messages"],
+                             [dict(role="user", text="show tests"), dict(role="assistant", text="reply")])
+
+    def test_chat_does_not_reuse_previous_occupants_transcript(self):
+        original = self.read(view="chat")["messages"]
+        other = dict(self.parent, id="eafdd167-2519-45b5-8503-6d7ba3e16db6")
+        self.panes[0] = pane(1, other, "idle")
+        with patch("subprocess.run") as run:
+            run.return_value.returncode = 0
+            run.return_value.stdout = b"Second pane"
+            result = self.read(view="auto", session=self.parent["id"])
+            self.assertNotIn("messages", result)
+            self.assertEqual(result["text"], "Second pane")
+        self.panes[0] = pane(1, self.parent, "idle")
+        self.assertEqual(self.read(view="chat")["messages"], original)
+
+    def test_chat_bounds_large_transcripts_and_message_count(self):
+        path = self.marker_dir / self.parent["project"] / (self.parent["id"] + ".jsonl")
+        with path.open("a") as stream:
+            print("x" * (4 * 1024 * 1024), file=stream)
+            for i in range(50):
+                print(json.dumps(dict(type="user", message=dict(content=str(i)))), file=stream)
+        result = self.read(view="auto")
+        self.assertEqual([m["text"] for m in result["messages"]], list(map(str, range(10, 50))))
+
+    def test_legacy_terminal_ansi_history_and_blocked_prompt(self):
+        with patch("subprocess.run") as run:
+            run.return_value.returncode = 0
+            run.return_value.stdout = b"approve?"
+            self.assertEqual(self.read()["text"], "approve?")
+            self.assertNotIn("--ansi", run.call_args.args[0])
+            self.panes[0]["agent_status"] = "blocked"
+            self.assertEqual(self.read(view="auto")["text"], "approve?")
+            self.assertIn("--ansi", run.call_args.args[0])
+            self.assertIn("messages", self.read(view="chat"))
+            self.read(view="history")
+            self.assertIn("recent", run.call_args.args[0])
+            self.panes[0] = pane(1)
+            self.assertEqual(self.read(view="auto")["text"], "approve?")
 
     def test_tabs_and_tree_no_desktop_focus(self):
         self.assertEqual(self.ask("workspaces")["spaces"][0]["name"], "Dev")

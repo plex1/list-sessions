@@ -94,10 +94,10 @@ interactive multi-factor prompts.
 - **Tabs** lists open tabs and their panes, including shells. Tap the workspace
   name at the top to change workspaces. **New** opens a Claude, Codex, shell
   or interactive picker tab in a directory you choose.
-- Tap a pane to read the terminal. **Switch** moves between panes and preserves
+- Tap a pane to read it. **Switch** moves between panes and preserves
   drafts while connected. Selecting a pane on the phone leaves desktop focus
   alone. Use **••• → Show on desktop** to focus the tab there. The menu also
-  opens recent history, renames a tab, splits a pane or closes it after
+  renames a tab, splits a pane or closes it after
   confirmation. Closing a pane ends that terminal on the computer too.
 - **Send** submits a prompt to an idle agent or runs a line in a terminal.
   **Paste** enters text without adding Enter. Use the scrollable key bar for
@@ -114,10 +114,26 @@ interactive multi-factor prompts.
   An existing idle parent can receive the review in its own tab.
   **Reparent…** previews the new destination and requires confirmation.
 
-The terminal is a periodically refreshed text snapshot. It does not emulate
-a full terminal, stream every frame, or send background notifications. If a
-connection drops, reconnect and check the pane before repeating input.
-The first history load may take a few seconds on large accounts.
+### Reading a session on a phone
+
+- **Chat** opens by default when Herdr identifies a Claude or Codex session
+  and its saved conversation is available. Prompts and replies wrap to the
+  phone width. Swipe code blocks sideways or tap **Copy**. This view shows
+  up to 40 recent messages and leaves out tool calls and terminal controls.
+- **Live** shows the current screen, including tool progress, prompts and
+  the key bar. It keeps the desktop columns and colors. Swipe sideways for
+  wide lines. Shells and panes without a matching transcript open here.
+  In automatic mode, a blocked agent also opens here for approval.
+- **History** shows up to 400 lines of terminal scrollback. Use it to
+  inspect build errors and other output missing from Chat.
+- **A−** and **A+** adjust the type size separately for Chat and the terminal.
+  Scroll up to pause following new text. Tap **↓** to return to the latest.
+
+Install the update over your existing app to keep its SSH key. Reconnect
+after updating the computer's `list-sessions-mobile` helper. Older helpers
+provide plain terminal output only. The app polls while open, so Chat can
+lag behind Live while the agent writes its transcript. If a connection
+drops, reconnect and check the pane before repeating input.
 
 ## Build from source
 
