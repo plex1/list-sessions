@@ -72,6 +72,93 @@ class HerdrTests(base.SessionFixture):
         self.assertEqual(self.calls[-1], ("agent", "focus", "w1:p3"))
         self.assertFalse(any(c[:2] == ("tab", "create") for c in self.calls))
 
+    def waiting_pair(self):
+        parent = sessions.new_link(self.parent, "fork", "to_mlir")
+        sessions.save_link(parent)
+        self.write_session(parent["child"])
+        child = sessions.new_link(dict(parent["child"], link=parent, child_agent="codex"),
+                                  "independent", "review")
+        sessions.save_link(child)
+        self.panes[:] = [pane(1, child["child"], "idle"), pane(2, parent["child"], "working"),
+                         pane(3, self.parent, "idle")]
+        tabs = sessions.Herdr(include_current=True)
+        return tabs, dict(caller=sessions.wait_endpoint(tabs, tabs.current_key),
+                          target=sessions.wait_target(tabs, "parent"))
+
+    def test_wait_resolves_parent_main_and_explicit_session(self):
+        tabs, job = self.waiting_pair()
+        for selector in ("to_mlir", "w1:p2", job["target"]["id"], sessions.short_id(job["target"])):
+            self.assertEqual(sessions.wait_target(tabs, selector), job["target"])
+        self.assertEqual(sessions.wait_target(tabs, "main")["id"], self.parent["id"])
+        with self.assertRaisesRegex(sessions.SessionError, "itself"):
+            sessions.wait_target(tabs, "review")
+        with self.assertRaises(sessions.SessionError):
+            sessions.wait_target(tabs, "missing")
+        self.panes.append(dict(self.panes[1], pane_id="w1:p4", terminal_id="term_4"))
+        tabs.poll()
+        with self.assertRaisesRegex(sessions.SessionError, "multiple"):
+            sessions.wait_target(tabs, "parent")
+
+    def test_wait_uses_tree_status_and_waits_for_both_agents(self):
+        tabs, job = self.waiting_pair()
+        with patch.object(tabs, "status", wraps=tabs.status) as status:
+            self.assertEqual(sessions.wait_ready(tabs, job, None, 0), (None, False))
+            status.assert_called_once_with(job["target"])
+        self.panes[1]["agent_status"] = "idle"
+        self.assertEqual(sessions.wait_ready(tabs, job, None, 1), (1, False))
+        for state in ("working", "unknown", "blocked"):
+            self.panes[1]["agent_status"] = state
+            self.assertEqual(sessions.wait_ready(tabs, job, 1, 8), (None, False))
+        self.panes[1]["agent_status"] = "done"
+        self.panes[0]["agent_status"] = "working"
+        self.assertEqual(sessions.wait_ready(tabs, job, 8, 14), (8, False))
+        self.panes[0]["agent_status"] = "idle"
+        self.assertEqual(sessions.wait_ready(tabs, job, 8, 15), (8, True))
+
+    def test_wait_stops_when_either_session_is_replaced(self):
+        for index in (0, 1):
+            tabs, job = self.waiting_pair()
+            self.panes[index]["agent_session"]["value"] = str(uuid.uuid4())
+            tabs.poll()
+            with self.assertRaises(sessions.SessionError):
+                sessions.wait_ready(tabs, job, 0, 10)
+
+    def test_background_wake_is_one_shot_and_only_targets_the_caller(self):
+        tabs, _ = self.waiting_pair()
+        self.panes[1]["agent_status"] = "idle"
+        with patch("subprocess.Popen", return_value=Mock(pid=os.getpid())) as start:
+            sessions.agent_wait(["--wait-for", "parent"])
+            self.assertTrue(start.call_args.kwargs["start_new_session"])
+            args = start.call_args.args[0][-3:]
+            with self.assertRaisesRegex(sessions.SessionError, "Already waiting"):
+                sessions.agent_wait(["--wait-for", "main"])
+        with patch("time.monotonic", side_effect=[1, 8]), patch("time.sleep"):
+            sessions.agent_wait(args)
+            sessions.agent_wait(args)
+        prompts = [call for call in self.calls if call[:2] == ("agent", "prompt")]
+        self.assertEqual(prompts, [("agent", "prompt", tabs.pane, sessions.WAKE_MESSAGE)])
+        self.assertFalse(any("focus" in call for call in self.calls))
+
+    def test_cancelled_wait_cannot_deliver_or_override_replacement(self):
+        self.waiting_pair()
+        with patch("subprocess.Popen", return_value=Mock(pid=os.getpid())) as start:
+            sessions.agent_wait(["--wait-for", "parent"])
+            old = start.call_args.args[0][-3:]
+            sessions.agent_wait(["--cancel-wait"])
+            sessions.agent_wait(["--wait-for", "main"])
+            sessions.agent_wait(old)
+            with patch("builtins.print") as output:
+                sessions.agent_wait(["--wait-status"])
+                self.assertIn("waiting", output.call_args.args[0])
+                self.assertIn("w1:p3", output.call_args.args[0])
+        self.assertFalse(any("prompt" in call for call in self.calls))
+
+    def test_wait_without_herdr_is_explicit_and_starts_nothing(self):
+        with patch.dict(os.environ, HERDR_ENV=""), patch("subprocess.Popen") as start, \
+                self.assertRaisesRegex(sessions.SessionError, "live Herdr"):
+            sessions.agent_wait(["--wait-for", "parent"])
+        start.assert_not_called()
+
     def test_claude_fork_id_mismatch_uses_foreground_session(self):
         child = sessions.new_link(self.parent, "fork", "to_mlir")["child"]
         self.write_session(child)

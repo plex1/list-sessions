@@ -1,0 +1,4 @@
+interface:
+  display_name: "Wait for Agent"
+  short_description: "Resume a task when another Herdr session is idle"
+  default_prompt: "Use $wait-for-agent to wait until the parent is idle, then review its changes."

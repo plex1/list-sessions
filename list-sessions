@@ -14,6 +14,10 @@ Usage:
     list-sessions -i | --interactive  # browse, fork, branch, split subtrees and merge
     list-sessions -ai            # browse all projects interactively (-a -i)
     list-sessions -i --no-herdr  # open the agent in this terminal and exit as usual
+    list-sessions --wait-for parent  # wake this Herdr agent when its parent is idle
+    list-sessions --wait-for NAME    # alternatively use a linked name, session ID or pane ID
+    list-sessions --wait-status      # inspect this agent's background wait
+    list-sessions --cancel-wait      # cancel this agent's background wait
     list-sessions -h | --help    # this help
 
 Interactive mode: ↑/↓ (or j/k) to move, PgUp/PgDn, g/G for top/bottom, q to quit.
@@ -1114,7 +1118,8 @@ def live_pane_key(pane):
 
 
 class Herdr:
-    def __init__(self):
+    def __init__(self, *, include_current=False):
+        self.include_current = include_current
         self.panes = {}
         self.opening = {}
         self.workspace = os.environ["HERDR_WORKSPACE_ID"]
@@ -1138,13 +1143,20 @@ class Herdr:
                 p.get(k) for k in ("terminal_id", "pane_id", "tab_id", "workspace_id")) for p in panes):
             raise SessionError("Missing Herdr pane metadata.")
         active = {}
+        self.duplicates = set()
+        self.current_key = None
         current = None
         for pane in panes:
             if pane["pane_id"] == self.pane:
                 current = pane
-                continue
+                if not self.include_current:
+                    continue
             key = live_pane_key(pane)
+            if pane is current:
+                self.current_key = key
             if key:
+                if key in active:
+                    self.duplicates.add(key)
                 active[key] = pane
         if not current or current["workspace_id"] != self.workspace or current["tab_id"] != self.tab:
             raise SessionError("The current Herdr pane is unavailable.")
@@ -1245,6 +1257,152 @@ class Herdr:
         herdr("agent", "prompt", pane["pane_id"], task, "--wait", "--until", "idle",
               "--until", "done", timeout=None)
         return True
+
+
+IDLE_SECONDS = 5
+WAKE_MESSAGE = (
+    "list-sessions: The agent you asked to wait for is now idle. "
+    "Continue only the task you deferred in this conversation, subject to newer user instructions. "
+    "Check the current work first. Idle does not prove that the task succeeded."
+)
+
+
+def wait_endpoint(tabs, key):
+    """Pin each end to one live session in one terminal, even if a tab is reused."""
+    pane = tabs.panes.get(key)
+    if not pane or not pane.get("agent") or pane["agent"] != key[0]:
+        raise SessionError("The agent is closed or Herdr cannot verify its session ID.")
+    if key in tabs.duplicates:
+        raise SessionError("The session is open in multiple panes. Close the duplicate first.")
+    return dict(agent=key[0], id=key[1], pane=pane["pane_id"], terminal=pane["terminal_id"])
+
+
+def wait_target(tabs, selector):
+    links = load_links()
+    if selector in ("parent", "main"):
+        link = links.get(tabs.current_key[1])
+        if not link or session_key(link["child"]) != tabs.current_key:
+            raise SessionError("No linked parent for this session. Specify an agent session or pane ID.")
+        key = session_key(link[selector])
+    else:
+        matches = set()
+        for key, pane in tabs.panes.items():
+            link = links.get(key[1])
+            name = link["name"] if link and session_key(link["child"]) == key else None
+            if selector in (name, key[1], pane["pane_id"], short_id(dict(agent=key[0], id=key[1]))):
+                matches.add(key)
+        if len(matches) != 1:
+            raise SessionError("Expected one live match. Use a unique session ID or Herdr pane ID.")
+        key = matches.pop()
+    if key == tabs.current_key:
+        raise SessionError("An agent cannot wait for itself.")
+    return wait_endpoint(tabs, key)
+
+
+@contextmanager
+def wait_lock(path):
+    # A cancellation and a wake-up must not both succeed.
+    import fcntl
+    with path.with_suffix(".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def save_wait(path, job):
+    with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False) as stream:
+        json.dump(job, stream)
+    os.replace(stream.name, path)
+
+
+def wait_ready(tabs, job, since, now):
+    caller, target = job["caller"], job["target"]
+    for endpoint in (caller, target):
+        if wait_endpoint(tabs, session_key(endpoint)) != endpoint:
+            raise SessionError("An agent changed sessions or terminals.")
+    if session_key(caller) != tabs.current_key:
+        raise SessionError("The requesting conversation changed.")
+    # Use the same identity and status resolution as the interactive tree.
+    settled = ("Idle", "Done")
+    if tabs.status(target) not in settled:
+        return None, False
+    if since is None:
+        since = now
+    return since, now - since >= IDLE_SECONDS and tabs.status(caller) in settled
+
+
+def watch_idle(terminal, token):
+    path = tab_state(terminal).parent / "waits" / terminal
+    since = None
+    while True:
+        with wait_lock(path):
+            job = json.loads(path.read_text())
+            if job["token"] != token or job["state"] != "waiting":
+                return
+        try:
+            tabs = Herdr(include_current=True)
+            since, ready = wait_ready(tabs, job, since, time.monotonic())
+        except SessionError as exc:
+            outcome = f"stopped: {exc}"
+        else:
+            if not ready:
+                time.sleep(2)
+                continue
+            outcome = None
+        with wait_lock(path):
+            current = json.loads(path.read_text())
+            if current["token"] != token or current["state"] != "waiting":
+                return
+            if outcome is None:
+                # Deliver exactly once to our own pane. Never retry an ambiguous submission.
+                try:
+                    herdr("agent", "prompt", tabs.pane, WAKE_MESSAGE)
+                    outcome = "wake sent"
+                except SessionError as exc:
+                    outcome = f"delivery unconfirmed: {exc}"
+            save_wait(path, dict(current, state=outcome))
+        return
+
+
+def agent_wait(args):
+    if os.environ.get("HERDR_ENV") != "1" or not shutil.which("herdr"):
+        raise SessionError("Agent waits require a live Herdr pane.")
+    if len(args) == 3 and args[0] == "--watch-idle":
+        return watch_idle(args[1], args[2])
+    if not (args in (["--wait-status"], ["--cancel-wait"]) or
+            (len(args) == 2 and args[0] == "--wait-for" and args[1])):
+        raise SessionError("Use --wait-for parent|main|NAME|ID, --wait-status or --cancel-wait.")
+    tabs = Herdr(include_current=True)
+    caller = wait_endpoint(tabs, tabs.current_key)
+    path = tabs.marker.parent / "waits" / tabs.marker.name
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with wait_lock(path):
+        job = json.loads(path.read_text()) if path.exists() else None
+        if job and job["caller"] != caller:
+            job = None
+        if job and job["state"] == "waiting":
+            try:
+                os.kill(job["pid"], 0)
+            except ProcessLookupError:
+                job["state"] = "watcher stopped"
+        if args[0] == "--wait-for":
+            if job and job["state"] == "waiting":
+                raise SessionError("Already waiting. Check --wait-status or use --cancel-wait first.")
+            target = wait_target(tabs, args[1])
+            token = uuid.uuid4().hex
+            proc = subprocess.Popen(
+                [sys.executable, str(Path(__file__).resolve()), "--watch-idle", path.name, token],
+                cwd=path.parent, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, start_new_session=True)
+            job = dict(token=token, pid=proc.pid, state="waiting", caller=caller, target=target)
+            save_wait(path, job)
+        elif not job:
+            print("No wait for this session.")
+            return
+        elif args[0] == "--cancel-wait" and job["state"] == "waiting":
+            job["state"] = "cancelled"
+            save_wait(path, job)
+        target = job["target"]
+        print(f'{job["state"]} · {AGENTS[owner(target)]} {short_id(target)} · {target["pane"]}')
 
 
 def run_herdr_job(token):
@@ -2016,9 +2174,12 @@ def expand_short_options(argv):
 
 
 def main(argv) -> int:
-    if len(argv) == 2 and argv[0] == "--herdr-job":
+    if argv and argv[0] in ("--wait-for", "--wait-status", "--cancel-wait", "--watch-idle", "--herdr-job"):
         try:
-            run_herdr_job(argv[1])
+            if argv[0] == "--herdr-job" and len(argv) == 2:
+                run_herdr_job(argv[1])
+            else:
+                agent_wait(argv)
             return 0
         except (EOFError, KeyboardInterrupt):
             print("Cancelled.", file=sys.stderr)

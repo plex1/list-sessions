@@ -46,6 +46,9 @@ list-sessions -r | --recap   # add a recap line: active span, idle time, last pr
 list-sessions -i | --interactive   # browse, fork, branch, split subtrees and merge
 list-sessions -ai            # browse all projects interactively (-a -i)
 list-sessions -i --no-herdr  # use the original same-terminal workflow inside Herdr
+list-sessions --wait-for parent  # wake this Herdr agent when the parent is idle
+list-sessions --wait-status      # inspect this session's current or last wait
+list-sessions --cancel-wait      # cancel its pending wait
 list-sessions -h | --help
 ```
 
@@ -113,6 +116,52 @@ Herdr can omit a session ID or report a different ID for a Claude fork.
 The picker tracks its own launches and checks Claude's foreground session
 records when the IDs disagree. For externally started agents, it needs an
 agent and session ID match. Two conversations can share the same directory.
+
+### Wait for another agent from inside a conversation
+
+Start a child normally, for example with `n` on `to_mlir`. In the child
+conversation, use the optional [wait-for-agent skill](skills/wait-for-agent/SKILL.md).
+You can decide what to wait for at any point, without restarting the child.
+
+> Wait until my parent is idle. Then review the MLIR translation for signed
+> arithmetic errors and missing tests. Leave the files unchanged.
+
+Or, to watch a different session, say “Wait for `to_mlir` to go idle, then
+check the documentation against the implementation.”
+
+To install the skill from the repository root, link it for the CLIs you use.
+
+```bash
+mkdir -p ~/.claude/skills ~/.codex/skills
+ln -s "$PWD/skills/wait-for-agent" ~/.claude/skills/
+ln -s "$PWD/skills/wait-for-agent" ~/.codex/skills/
+```
+
+Open a new agent session to pick up the skill. You can also invoke it
+explicitly with `/wait-for-agent` in Claude or `$wait-for-agent` in Codex.
+The child runs one of these commands from its own Herdr pane.
+
+| Command | Target |
+| --- | --- |
+| `list-sessions --wait-for parent` | Immediate parent recorded by the picker |
+| `list-sessions --wait-for main` | Root of the linked family |
+| `list-sessions --wait-for to_mlir` | A unique live linked name, session ID, or Herdr pane ID |
+
+Keep both agent tabs open. The picker can be closed. A local background
+process checks the same statuses you see in the tree. After five seconds
+of consecutive `Idle` or `Done` observations, it sends one readiness message
+to the requesting conversation when that agent is also idle. An already-idle
+target qualifies. `Working`, `Blocked` and unknown states reset the timer.
+Idle can mean the agent is waiting for input, so check its work before
+assuming it finished successfully.
+
+The watcher sends no task text or transcript to the other agent. Polling
+makes no model calls. The wake-up starts a new turn in the requesting
+session, which can count toward usage. Ask the same child to check or cancel
+its wait with `--wait-status` or `--cancel-wait`. Only one wait can run per
+requesting session. Losing the Herdr connection, changing sessions or
+closing a watched pane stops the wait. This feature requires access to
+Herdr's local socket and the agent session IDs.
 
 ### Start inside a nested repository
 
