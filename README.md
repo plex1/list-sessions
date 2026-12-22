@@ -6,6 +6,10 @@ Use `n` to start an **independent** conversation in the same directory.
 See [Development workflows](#development-workflows)
 for a mixed-agent example and other ways to organize your work.
 
+The [Android companion](android/README.md) connects over SSH, including
+through Tailscale. Browse the same session tree, switch between live Herdr
+tabs, send prompts, and complete branch and merge workflows on your phone.
+
 ```text
 ● [Claude] [main] Spire HDL development              c209a7c7
 ├──● [Codex] to-mlir [branch]                        019ac156

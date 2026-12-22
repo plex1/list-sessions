@@ -1,0 +1,222 @@
+#!/usr/bin/env python3
+"""Private stdio companion for the Sessions Android client. Run through SSH."""
+import json
+import os
+import runpy
+import shlex
+import subprocess
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+os.environ["PATH"] = str(Path.home() / ".local/bin") + os.pathsep + os.environ.get("PATH", "")
+s = SimpleNamespace(**runpy.run_path(str(Path(__file__).resolve().with_name("list-sessions"))))
+h = s.herdr
+Error = s.SessionError
+KEYS = {"enter", "up", "down", "left", "right", "escape", "tab", "backspace", "ctrl-c",
+        "ctrl-d", "space", "pageup", "pagedown", "y", "n", "q", "t", "d", "P", "a", "m", "b", "s", "f", "u", "r"}
+
+
+def required(request, name, limit=256):
+    value = request.get(name)
+    if not isinstance(value, str) or not value.strip() or len(value) > limit or "\0" in value:
+        raise Error("Invalid " + name)
+    return value
+
+
+def selected(items, field, value):
+    for item in items:
+        if item[field] == value:
+            return item
+    raise Error("This item is no longer available. Refresh the list.")
+
+
+def pane_info(p):
+    key = s.live_pane_key(p)
+    return dict(id=p["pane_id"], terminal=p["terminal_id"], tab=p["tab_id"], workspace=p["workspace_id"],
+                agent=p.get("agent") or "", status=p.get("agent_status") or "unknown",
+                session=key[1] if key else "", cwd=p.get("foreground_cwd") or p.get("cwd") or "")
+
+
+def target(p):
+    return dict(workspace=p["workspace_id"], tab=p["tab_id"], pane=p["pane_id"], terminal=p["terminal_id"])
+
+
+def checked_pane(req):
+    p = h("pane", "get", required(req, "pane"))["pane"]
+    if p["terminal_id"] != required(req, "terminal") or p["workspace_id"] != req.get("workspace"):
+        raise Error("Terminal changed. Select it again.")
+    return p
+
+
+def snapshot(p, history):
+    args = ["herdr", "pane", "read", p["pane_id"], "--raw", "--source",
+            "recent" if history else "visible"]
+    if history:
+        args.extend(["--lines", "400"])
+    raw = subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True, timeout=6)
+    if raw.returncode:
+        raise Error("Unable to read the selected pane.")
+    tab = h("tab", "get", p["tab_id"])["tab"]
+    return dict(pane=pane_info(p), name=tab.get("label") or "",
+                text=raw.stdout[-180000:].decode("utf-8", "replace").rstrip())
+
+
+def directory(req):
+    cwd = Path(required(req, "cwd", 4096)).expanduser().resolve()
+    if not cwd.is_dir():
+        raise Error("The working directory does not exist.")
+    return str(cwd)
+
+
+class Bridge:
+    def __init__(self):
+        self.rows = {}
+        self.preview = None
+
+    def request(self, req):
+        if not isinstance(req, dict):
+            raise Error("Expected a request object.")
+        op = required(req, "op")
+        if op == "workspaces":
+            spaces = h("workspace", "list")["workspaces"]
+            return dict(host=os.uname().nodename, spaces=[dict(id=w["workspace_id"],
+                        name=w.get("label") or w["workspace_id"], active=w.get("focused", False),
+                        count=w["tab_count"]) for w in spaces])
+        ws = required(req, "workspace")
+        if op == "tabs":
+            tabs = h("tab", "list", "--workspace", ws)["tabs"]
+            panes = h("pane", "list", "--workspace", ws)["panes"]
+            return dict(tabs=[dict(id=t["tab_id"], name=t.get("label") or "Tab " + str(t["number"]),
+                                   panes=[pane_info(p) for p in panes if p["tab_id"] == t["tab_id"]])
+                              for t in tabs])
+        if op == "new":
+            kind = required(req, "kind")
+            commands = {"shell": None, "claude": "claude", "codex": "codex",
+                        "picker": shlex.quote(str(Path(__file__).resolve().with_name("list-sessions"))) + " -i"}
+            if kind not in commands:
+                raise Error("Choose a launch type.")
+            label = required(req, "label", 64)
+            if not label.isprintable():
+                raise Error("Invalid tab label.")
+            pane = h("tab", "create", "--workspace", ws, "--cwd", directory(req),
+                     "--label", label, "--no-focus")["root_pane"]
+            if commands[kind]:
+                h("pane", "run", pane["pane_id"], commands[kind])
+            return target(pane)
+        if op in ("read", "send", "key", "rename", "close", "split", "focus"):
+            p = checked_pane(req)
+            pid, tid = p["pane_id"], p["tab_id"]
+            if op == "read":
+                return snapshot(p, req.get("history"))
+            if op == "rename":
+                label = required(req, "label", 64)
+                if not label.isprintable():
+                    raise Error("Invalid tab label.")
+                h("tab", "rename", tid, label)
+                return {}
+            if op == "focus":
+                h("tab", "focus", tid)
+                return {}
+            if op == "split":
+                return target(h("pane", "split", pid, "--direction", "right", "--no-focus")["pane"])
+            live = pane_info(p)
+            if req.get("agent") != live["agent"] or req.get("session") != live["session"]:
+                raise Error("Pane occupant changed. Check the terminal before sending.")
+            if op == "close":
+                if req.get("confirm") != pid:
+                    raise Error("Confirm closing the selected pane.")
+                h("pane", "close", pid)
+                return {}
+            if op == "key":
+                key = required(req, "key")
+                if key not in KEYS:
+                    raise Error("Unsupported key")
+                h("pane", "send-keys", pid, key)
+            else:
+                text = required(req, "text", 16000)
+                if any(ord(c) < 32 and c != "\n" for c in text):
+                    raise Error("Unsupported control characters.")
+                if req.get("paste"):
+                    h("pane", "send-text", pid, text)
+                elif live["agent"]:
+                    if live["status"] not in ("idle", "done"):
+                        raise Error("Agent isn't ready. Use the key bar for a prompt or choose Paste.")
+                    h("agent", "prompt", pid, text)
+                else:
+                    if "\n" in text:
+                        raise Error("Use Paste for multiline terminal input.")
+                    h("pane", "run", pid, text)
+            return {}
+        if op == "tree":
+            codex = s.codex_projects()
+            if req.get("cwd"):
+                cwd = Path(directory(req))
+                repo = None
+                if req.get("ancestors"):
+                    repo = Path(s.git(cwd, "rev-parse", "--show-toplevel")).resolve()
+                rows = s.local_sessions(cwd, codex, ancestor_repo=repo)
+            else:
+                projects = {p for p in s.ROOT.glob("*") if p.is_dir()} | {s.ROOT / key for key in codex}
+                rows = s.interactive_rows(projects, show_all=True, codex=codex)
+            self.rows = {r["id"]: r for r in rows}
+            tabs = s.Herdr(remote_workspace=ws)
+            result = []
+            for r in rows:
+                link = r.get("link", {})
+                result.append(dict(id=r["id"], agent=s.owner(r), name=link.get("name") or r["title"][:140],
+                    kind=link.get("kind") or ("main" if r.get("main") else "session"),
+                    depth=r["depth"], connector=r["connector"], cwd=r.get("cwd") or "",
+                    status=tabs.status(r), merged=link.get("last_merge", "")[:8],
+                    pending=bool(r.get("pending")), short=s.short_id(r)))
+            return dict(rows=result)
+        row = self.rows.get(required(req, "id"))
+        if not row:
+            raise Error("Refresh Sessions before choosing an action.")
+        link = row.get("link")
+        if link != s.load_links().get(row["id"]):
+            raise Error("Session link changed. Refresh Sessions.")
+        if op == "details":
+            return dict(fields=s.preview_fields(row), last=(row.get("last_prompt") or "")[:1600])
+        tabs = s.Herdr(remote_workspace=ws)
+        if op == "launch":
+            action = required(req, "action")
+            agent = req.get("child", s.owner(row))
+            if action not in ("resume", "branch", "subtree", "fork", "independent", "merge") or agent not in s.AGENTS:
+                raise Error("Unknown action or agent")
+            return target(tabs.dispatch(action, dict(row, child_agent=agent)))
+        if op == "reparent" and link:
+            parent = self.rows.get(required(req, "parent"))
+            if not parent:
+                raise Error("Choose a parent.")
+            proposed = s.reparent_plan(link, parent, tabs)
+            token = s.uuid.uuid4().hex
+            self.preview = (token, link, proposed)
+            new = proposed[0]
+            return dict(token=token, name=s.parent_name(new), repo=new.get("repo", ""),
+                        target=new.get("target", "Conversation only"))
+        if op == "confirm" and self.preview:
+            token, original, proposed = self.preview
+            self.preview = None
+            if original == link and token == required(req, "token"):
+                s.apply_reparent(link, proposed, tabs)
+                return {}
+        raise Error("Action unavailable. Refresh and try again.")
+
+
+def serve():
+    bridge = Bridge()
+    # Use the same incremental transcript cache as the desktop picker.
+    os.environ["HERDR_ENV"] = "1"
+    for raw in sys.stdin.buffer:
+        try:
+            if len(raw) > 128000:
+                raise Error("Request too large")
+            response = dict(result=bridge.request(json.loads(raw)))
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError, Error, subprocess.TimeoutExpired) as exc:
+            response = dict(error=str(exc)[:512] or "Request failed")
+        print(json.dumps(response, ensure_ascii=True), flush=True)
+
+
+if __name__ == "__main__":
+    serve()

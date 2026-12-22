@@ -1,0 +1,122 @@
+# Sessions for Android
+
+An Android 9+ client for the same Claude Code and Codex sessions and Herdr
+tabs you use on your computer. It connects over SSH and runs
+`~/.local/bin/list-sessions-mobile` on the computer. The helper speaks JSON
+over that connection and exits when you disconnect. No separate web service
+or Collie credentials are needed.
+
+## Set up the computer
+
+Use the account that runs Herdr. Start Herdr with at least one workspace.
+Install both executables from the same checkout. From the repository root,
+run the following for a new installation.
+
+```bash
+mkdir -p ~/.local/bin
+ln -s "$PWD/list-sessions" ~/.local/bin/list-sessions
+ln -s "$PWD/list-sessions-mobile" ~/.local/bin/list-sessions-mobile
+```
+
+If you already have a link to `list-sessions`, keep it and add the second
+link. The helper needs Python 3.8+, Git, the Herdr CLI on PATH or in
+`~/.local/bin`, and access to your Herdr socket. It uses the default Herdr
+server unless the SSH environment sets `HERDR_SOCKET_PATH`. Check discovery
+from another terminal with a read-only request.
+
+```bash
+printf '%s\n' '{"op":"workspaces"}' | ssh user@host '~/.local/bin/list-sessions-mobile'
+```
+
+### Reach the computer from Tailscale
+
+If SSH already works on your phone, use that hostname and port. An HTTPS
+address that only serves Collie will need a separate SSH route. A private
+[Tailscale Serve TCP forward](https://tailscale.com/docs/reference/tailscale-cli/serve)
+is one option when the computer runs Tailscale in userspace.
+
+Only enable this if other devices permitted by your tailnet policy should be
+able to reach the computer's SSH login. Review the policy first. Forwarding
+to localhost also affects how sshd sees the connection's source address.
+The app can control shells with the full privileges of the SSH account.
+
+```bash
+tailscale serve status
+# Optional, only on an unused tailnet port
+tailscale serve --bg --tcp=2222 tcp://127.0.0.1:22
+tailscale serve status
+# To remove just that forward later
+tailscale serve --tcp=2222 off
+```
+
+For a user-level daemon, pass `--socket=/path/to/tailscaled.sock` before
+`serve`. Keep this private to the tailnet. Never expose the helper directly
+on a network or use Funnel for it.
+
+## Connect from the phone
+
+1. Install the signed `Sessions.apk` on Android. Enable Tailscale.
+2. Enter `user@hostname:port` in **SSH address**. Port 22 is the default.
+3. Use your SSH password if your server accepts it. Alternatively tap
+   **Get this phone’s public key** and install that public line as a separate
+   entry in your account's `~/.ssh/authorized_keys` through a trusted login.
+   Keep the password blank for device-key authentication. The private key
+   stays in the [Android Keystore](https://developer.android.com/privacy-and-security/keystore).
+4. Compare the fingerprint before accepting. Check the SSH server's public
+   key directly on the computer. The app prefers ECDSA P-256 and also
+   supports RSA with SHA-2.
+
+   ```bash
+   ssh-keygen -lf /etc/ssh/ssh_host_ecdsa_key.pub
+   ssh-keygen -lf /etc/ssh/ssh_host_rsa_key.pub
+   ```
+
+The app remembers the address, pinned host key, selected workspace and
+folder. It does not save passwords. A changed host key stops the connection.
+Verify the change independently before using **Forget saved host key**.
+Remove the device's public key from the server to revoke access if your phone
+is lost. The app doesn't support jump hosts, browser-based SSH login or
+interactive multi-factor prompts.
+
+## Use your workspace
+
+- **Tabs** lists open tabs and their panes, including shells. Tap the workspace
+  name at the top to change workspaces. **New** opens a Claude, Codex, shell
+  or interactive picker tab in a directory you choose.
+- Tap a pane to read the terminal. **Switch** moves between panes and preserves
+  drafts while connected. Selecting a pane on the phone leaves desktop focus
+  alone. Use **••• → Show on desktop** to focus the tab there. The menu also
+  opens recent history, renames a tab, splits a pane or closes it after
+  confirmation. Closing a pane ends that terminal on the computer too.
+- **Send** submits a prompt to an idle agent or runs a line in a terminal.
+  **Paste** enters text without adding Enter. Use the scrollable key bar for
+  approvals, blank answers, navigation and interrupts. Read the prompt first.
+  Tapping **Tabs** or disconnecting keeps the remote processes running.
+- **Sessions** shows Claude and Codex history grouped by parent, including
+  branch names and verified merges. Search by name, ID or directory. **Folder**
+  limits results to a project and can include parent sessions that visited
+  that checkout. **Refresh** reloads the tree after a workflow.
+- Select a session and choose **Open session** to return to its running pane
+  or resume it. **New child session** lets you choose a branch, subtree,
+  fork or independent session, then Claude or Codex. Complete the normal
+  picker prompts in the new tab. Use **Merge…** for the handover and review.
+  An existing idle parent can receive the review in its own tab.
+  **Reparent…** previews the new destination and requires confirmation.
+
+The terminal is a periodically refreshed text snapshot. It does not emulate
+a full terminal, stream every frame, or send background notifications. If a
+connection drops, reconnect and check the pane before repeating input.
+The first history load may take a few seconds on large accounts.
+
+## Build from source
+
+Use Linux, JDK 17, Python 3, curl and the Android SDK with platform 35 and
+build-tools 35.0.0. Set `JAVA_HOME` and `ANDROID_HOME`, then run
+`./android/build.sh`. The script fetches the pinned
+[JSch SSH library](https://github.com/mwiede/jsch) from Maven Central and checks
+its SHA-256 digest. It signs and verifies `android/out/Sessions.apk`.
+
+Keep `android/out/local.p12` and `android/out/local.pass` private and backed
+up for future updates. Share only the APK. You can supply a signing keystore
+with `SESSIONS_KEYSTORE` and `SESSIONS_STOREPASS`. Run `python3 -m unittest`
+from the repository root for the CLI and bridge tests.

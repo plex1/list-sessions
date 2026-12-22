@@ -1247,13 +1247,14 @@ def merge_label(link):
 class Herdr:
     MERGE_POLL_SECONDS = 2
 
-    def __init__(self, *, include_current=False):
+    def __init__(self, *, include_current=False, remote_workspace=None):
         self.include_current = include_current
         self.panes = {}
         self.opening = {}
-        self.workspace = os.environ["HERDR_WORKSPACE_ID"]
-        self.tab = os.environ["HERDR_TAB_ID"]
-        self.pane = os.environ["HERDR_PANE_ID"]
+        self.remote = remote_workspace is not None
+        self.workspace = remote_workspace if self.remote else os.environ["HERDR_WORKSPACE_ID"]
+        self.tab = None if self.remote else os.environ["HERDR_TAB_ID"]
+        self.pane = None if self.remote else os.environ["HERDR_PANE_ID"]
         self.poll()
 
     @classmethod
@@ -1287,9 +1288,14 @@ class Herdr:
                 if key in active:
                     self.duplicates.add(key)
                 active[key] = pane
-        if not current or current["workspace_id"] != self.workspace or current["tab_id"] != self.tab:
-            raise SessionError("The current Herdr pane is unavailable.")
-        self.marker = tab_state(current["terminal_id"])
+        if self.remote:
+            if not any(p["workspace_id"] == self.workspace for p in panes):
+                raise SessionError("The selected workspace is no longer open.")
+            self.marker = tab_state("mobile")
+        else:
+            if not current or current["workspace_id"] != self.workspace or current["tab_id"] != self.tab:
+                raise SessionError("The current Herdr pane is unavailable.")
+            self.marker = tab_state(current["terminal_id"])
         # Bridge the brief interval between queuing a resume and starting its CLI.
         for key, (pane, deadline) in list(self.opening.items()):
             if key in active or time.monotonic() >= deadline:
@@ -1315,8 +1321,9 @@ class Herdr:
         self.poll()
         pane = self.panes.get(session_key(row))
         if action == "resume" and pane:
-            self.focus(pane)
-            return
+            if not self.remote:
+                self.focus(pane)
+            return pane
         if action == "merge" and (not row.get("link") or row.get("pending")):
             raise SessionError("Select a started child session to merge.")
         if action == "merge":
@@ -1341,7 +1348,8 @@ class Herdr:
         label = f"{AGENTS[owner(row)]} {title}" if action == "resume" else f"{action} · {title}"
         if action == "merge":
             label = merge_label(row["link"])
-        created = herdr("tab", "create", "--workspace", self.workspace, "--cwd", os.getcwd(),
+        cwd = (row.get("cwd") or os.getcwd()) if self.remote else os.getcwd()
+        created = herdr("tab", "create", "--workspace", self.workspace, "--cwd", cwd,
                         "--label", label, "--no-focus", "--env", f"CLAUDE_CONFIG_DIR={ROOT.parent}",
                         "--env", f"CODEX_HOME={CODEX_HOME}")
         target = created.get("root_pane", {})
@@ -1359,7 +1367,9 @@ class Herdr:
             raise
         if action == "resume":
             self.opening[session_key(row)] = target, time.monotonic() + 5
-        herdr("tab", "focus", target["tab_id"])
+        if not self.remote:
+            herdr("tab", "focus", target["tab_id"])
+        return target
 
     def track(self, ref, name=None):
         with tempfile.NamedTemporaryFile("w", dir=self.marker.parent, delete=False) as stream:
