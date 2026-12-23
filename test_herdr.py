@@ -298,7 +298,7 @@ class HerdrTests(base.SessionFixture):
     def test_picker_busy_handover_requires_one_explicit_confirmation_per_action(self):
         self.panes.append(pane(3, self.parent, "working"))
         screen = Mock()
-        screen.getmaxyx.return_value = (24, 40)
+        screen.getmaxyx.side_effect = lambda: (24, 40 if screen.getch.call_count < 2 else 100)
         # Cancel a branch, accept after a refresh timeout, then cancel a fork.
         screen.getch.side_effect = [*map(ord, "abnb"), -1, *map(ord, "yaf"), 10, ord("q")]
         with patch("sys.stdin.isatty", return_value=True), patch("sys.stdout.isatty", return_value=True), \
@@ -307,6 +307,9 @@ class HerdrTests(base.SessionFixture):
         warnings = [c.args[2] for c in screen.addstr.call_args_list if "Source working" in c.args[2]]
         self.assertEqual(len(warnings), 3)
         self.assertIn("y continue · n cancel", warnings[0])
+        self.assertIn(sessions.BUSY_WARNING, warnings[1])
+        self.assertTrue(any(c.args[:2] == (22, 0) and sessions.BUSY_WARNING in c.args[2]
+                            for c in screen.addstr.call_args_list))
         self.assertEqual([c[2] for c in self.calls if c[:2] == ("pane", "run")], ["w1:p2"])
         job, = (sessions.state_dir() / "herdr").glob("*.job")
         terminal, action, ref = json.loads(job.read_text())

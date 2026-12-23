@@ -228,6 +228,7 @@ CODEX_HOME = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").resolv
 AGENTS = {"claude": "Claude", "codex": "Codex"}
 SHARED_KINDS = ("fork", "independent")
 WORKTREE_KINDS = ("branch", "subtree")
+BUSY_WARNING = "⚠ Handover may be incomplete."
 
 
 def owner(ref):
@@ -2032,7 +2033,7 @@ def run_herdr_job(token):
         row["dialogue"] = meta["dialogue"] if meta else []
     try:
         if row.get("busy_source"):
-            print(f'Source is {row["busy_source"]}. The handover may miss work in progress.')
+            print(f'Source is {row["busy_source"]}. {BUSY_WARNING}')
             if input(f"Continue with this {action} anyway? [y/N] ").strip().lower() != "y":
                 return
         session_action(action, row, worker=worker)
@@ -3015,8 +3016,12 @@ def run_interactive(local_rows, load_ancestors=None, *, tabs=None, reload_rows=N
         def confirm_busy(status):
             # Keep the selected source and destination fixed while awaiting a key.
             prompt = f" Source {status} · y continue · n cancel"
-            stdscr.addstr(0, 0, fit_text(prompt, W - 1, pad=True), warning_attr)
-            stdscr.addstr(H - 1, 0, fit_text(" Handover may miss work in progress.", W - 1, pad=True), warning_attr)
+            message = f" {BUSY_WARNING} {prompt}"
+            if text_width(message) <= W - 1:
+                stdscr.addstr(0, 0, fit_text(message, W - 1, pad=True), warning_attr)
+            else:
+                stdscr.addstr(H - 2, 0, fit_text(" " + BUSY_WARNING, W - 1, pad=True), warning_attr)
+                stdscr.addstr(H - 1, 0, fit_text(prompt, W - 1, pad=True), warning_attr)
             stdscr.refresh()
             while (key := stdscr.getch()) == -1:
                 pass
