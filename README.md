@@ -220,8 +220,8 @@ parent and `→` to the first child. Use `↑` and `↓` to visit other branches
 ```
 
 Lines show the session relationships recorded by this picker. In both
-views the yellow bar marks the selection. Git badges stay visible on that
-bar and are separate from the agent's live status.
+views the **magenta bar and ▸** mark the selected session. Git badges stay
+visible on the selection bar. Press `r` to refresh, including outside Herdr.
 
 - A green **✓ merged** means the recorded target contains the current
   child tip. The hash identifies that child commit. This also detects
@@ -229,8 +229,13 @@ bar and are separate from the agent's live status.
 - A green **✓ in sessions/main** means the original checkout contains the
   tip on the named branch while the separate integration target does not.
   Check **Merge into** before pressing `m`. The badge never retargets a merge.
-- **+ new commits** marks work added after a previously verified merge.
-  **Last merged** is historical when the current merge cannot be confirmed.
+- Yellow **+ new commits** marks a branch or subtree with commits beyond
+  its base that are still outside the target. This includes its first commit.
+- Yellow **! dirty** marks staged, unstaged or untracked changes in the
+  checkout. Sessions sharing that checkout share the warning. A green
+  merge badge can appear alongside it when the committed work is already
+  integrated. Narrow terminals abbreviate the warning to **!**.
+- **Last merged** is historical when the current merge cannot be confirmed.
   The preview retains the last verified hash.
 
 These checks use commit ancestry. They do not detect equivalent changes

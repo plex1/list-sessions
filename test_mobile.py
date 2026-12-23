@@ -141,11 +141,12 @@ class MobileTests(SessionFixture):
 
     def test_integration_badge_is_separate_from_agent_status(self):
         info = dict(state="original", target="sessions/main", commit="a" * 40)
-        row = dict(self.parent, title="Test", depth=1, connector="└──", integration=info)
+        row = dict(self.parent, title="Test", depth=1, connector="└──", integration=info, dirty=True)
         with patch.object(s, "local_sessions", return_value=[row]):
             mobile_row = self.ask("tree", cwd=str(self.repo))["rows"][0]
         self.assertEqual(mobile_row["status"], "Idle")
         self.assertEqual(mobile_row["integration"], info)
+        self.assertTrue(mobile_row["dirty"])
         self.assertEqual(mobile_row["merged"], "")
 
     def test_branch_opens_real_picker_job_with_selected_agent(self):

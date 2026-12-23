@@ -107,8 +107,10 @@ interactive multi-factor prompts.
   branch names and Git integration badges. Green **✓ MERGED** rows have
   the current child commit in the recorded target. **✓ IN** names the
   branch in the original checkout if it contains the commit instead.
-  **+ NEW COMMITS** means the child moved ahead after a verified merge.
-  The idle or working indicator stays separate. Tap **Refresh** after a merge.
+  Yellow **+ NEW COMMITS** marks unmerged commits, including the first one.
+  Yellow **! DIRTY** marks staged, unstaged or untracked changes in the
+  checkout, even if its commits are already merged. Sessions sharing a
+  checkout share the warning. Tap **Refresh** to update these badges.
   Search by name, ID, directory or badge text. **Folder**
   limits results to a project and can include parent sessions that visited
   that checkout. **Refresh** reloads the tree after a workflow.

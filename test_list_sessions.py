@@ -170,7 +170,8 @@ class SessionTests(SessionFixture):
                 patch.object(curses, "wrapper", lambda draw: draw(screen)), patch.object(curses, "curs_set"), \
                 patch.object(curses, "init_pair") as init, patch.object(curses, "color_pair", side_effect=lambda n: n):
             sessions.run_interactive(rows)
-        init.assert_any_call(1, curses.COLOR_BLACK, curses.COLOR_YELLOW)
+        init.assert_any_call(1, curses.COLOR_BLACK, curses.COLOR_MAGENTA)
+        init.assert_any_call(4, curses.COLOR_BLACK, curses.COLOR_YELLOW)
         init.assert_any_call(2, curses.COLOR_BLACK, curses.COLOR_CYAN)
         drawn = {c.args[0]: c.args[2:] for c in screen.addstr.call_args_list}
         self.assertTrue(drawn[1][0].startswith("▸"))
@@ -353,7 +354,10 @@ class GitTests(GitFixture):
         (child / "readme").write_text("new\n")
         sessions.git(child, "commit", "-qam", "change")
         tip = sessions.git(child, "rev-parse", "HEAD")
-        self.assertIsNone(self.rows()[1]["integration"])
+        first = self.rows()[1]
+        self.assertEqual(first["integration"], dict(state="new", target="main", commit=tip))
+        self.assertIn("+ new commits", sessions.tree_row(first, 90))
+        self.assertFalse(first["dirty"])
         sessions.git(self.repo, "merge", "--ff-only", tip)
         row = self.rows()[1]
         self.assertEqual(row["integration"], dict(state="merged", target="main", commit=tip))
@@ -389,7 +393,43 @@ class GitTests(GitFixture):
         self.assertEqual(sessions.load_links()[row["id"]], link)
         self.assertEqual(sessions.git(link["repo"], "rev-parse", "HEAD"), link["base"])
 
-    def test_green_merge_badge_does_not_hide_yellow_selection(self):
+    def test_dirty_checkout_shows_staged_unstaged_and_untracked_changes(self):
+        link = self.create(self.parent, "branch", "work")
+        child = Path(link["worktree"])
+        self.assertFalse(self.rows()[1]["dirty"])
+        (child / "readme").write_text("work in progress")
+        row = self.rows()[1]
+        self.assertTrue(row["dirty"])
+        self.assertIn("[branch] ! dirty", sessions.tree_row(row, 80))
+        self.assertFalse(self.rows()[0]["dirty"])
+        sessions.git(child, "add", "readme")
+        self.assertTrue(self.rows()[1]["dirty"])
+        sessions.git(child, "commit", "-qm", "first")
+        (child / "untracked").write_text("draft")
+        row = self.rows()[1]
+        self.assertIn("+ new commits ! dirty", sessions.list_row(row, 90))
+        self.assertIn("+ new commits ! dirty", sessions.tree_row(row, 90))
+        for width in (29, 39, 46, 50, 70):
+            for render in (sessions.tree_row, sessions.list_row):
+                line = render(row, width)
+                self.assertEqual(sessions.text_width(line), width)
+                self.assertIn("!", line)
+                self.assertIn("+ new", line)
+        (child / "untracked").unlink()
+        self.assertFalse(self.rows()[1]["dirty"])
+
+    def test_shared_sessions_check_dirty_state_once_per_checkout_per_refresh(self):
+        link = sessions.new_link(self.parent, "fork", "review")
+        sessions.save_link(link)
+        self.write_session(link["child"])
+        with patch.object(sessions, "checkout_dirty", wraps=sessions.checkout_dirty) as probe:
+            self.assertEqual([row["dirty"] for row in self.rows()], [False, False])
+            probe.assert_called_once_with(self.repo)
+            (self.repo / "readme").write_text("edit")
+            self.assertEqual([row["dirty"] for row in self.rows()], [True, True])
+            self.assertEqual(probe.call_count, 2)
+
+    def test_green_and_yellow_badges_preserve_magenta_selection(self):
         import curses
         from unittest.mock import Mock
         link = self.create(self.parent, "branch", "feature")
@@ -400,17 +440,23 @@ class GitTests(GitFixture):
         rows = self.rows()
         screen = Mock()
         screen.getmaxyx.return_value = (32, 80)
-        screen.getch.side_effect = map(ord, "jtq")
+        screen.getch.side_effect = map(ord, "jtrq")
+        (child / "readme").write_text("follow-up")
+        reload_rows = Mock(return_value=self.rows())
         with patch("sys.stdin.isatty", return_value=True), patch("sys.stdout.isatty", return_value=True), \
                 patch.object(curses, "wrapper", lambda draw: draw(screen)), patch.object(curses, "curs_set"), \
                 patch.object(curses, "init_pair") as init, patch.object(curses, "color_pair", side_effect=lambda n:n):
-            sessions.run_interactive(rows)
+            sessions.run_interactive(rows, reload_rows=reload_rows)
+        reload_rows.assert_called_once_with(False)
         init.assert_any_call(3, curses.COLOR_BLACK, curses.COLOR_GREEN)
         drawn = [c.args for c in screen.addstr.call_args_list if c.args[0] == 2]
         self.assertTrue(any(c[2].startswith("▸") and c[3] == 1 for c in drawn))
-        self.assertEqual(sum(c[2].startswith("✓ merged") and c[3] == (3 | curses.A_BOLD) for c in drawn), 3)
-        tree_line, badge = drawn[-2:]
+        self.assertEqual(sum(c[2].startswith("✓ merged") and c[3] == (3 | curses.A_BOLD) for c in drawn), 4)
+        tree_line, badge, dirty = drawn[-3:]
         self.assertIn("feature [branch] ✓ merged", tree_line[2])
+        self.assertEqual(tree_line[3], 1)
+        self.assertEqual(dirty[2:], ("! dirty", 4 | curses.A_BOLD))
+        self.assertEqual(dirty[1], tree_line[2].index("! dirty"))
         self.assertEqual(badge[1], tree_line[2].index("✓ merged"))
         self.assertTrue(tree_line[2].endswith(sessions.short_id(rows[1])))
 

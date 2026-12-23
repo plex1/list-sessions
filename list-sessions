@@ -592,6 +592,7 @@ def interactive_rows(projects, show_all=False, *, local_dir=None, repo=None, cod
                       reverse=True):
         if not row.get("link") or session_key(row["link"]["parent"]) not in rows:
             visit(row, 0)
+    mark_dirty(result)
     return result
 
 
@@ -604,6 +605,45 @@ def git(cwd, *args):
     if proc.returncode:
         raise SessionError(proc.stderr.strip() or f"git {args[0]} failed in {cwd}")
     return proc.stdout.strip()
+
+
+def checkout_dirty(root):
+    """Check tracked, staged and untracked changes without refreshing the index on disk."""
+    try:
+        proc = subprocess.run(["git", "--no-optional-locks", "status", "--porcelain=v1",
+                               "--untracked-files=normal"], cwd=root, capture_output=True, timeout=3)
+        if proc.returncode == 0:
+            return bool(proc.stdout)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return None
+
+
+def mark_dirty(rows):
+    """Sessions sharing a checkout share its status. Poll each root once per refresh."""
+    roots, states = {}, {}
+    for row in rows:
+        if row.get("pending") or row.get("started") is False:
+            continue
+        link = row.get("link") or {}
+        worktree = link.get("worktree")
+        path = worktree or row.get("preferred_repo") or row.get("cwd")
+        if not path:
+            continue
+        if path not in roots:
+            try:
+                cwd = Path(path).resolve()
+                candidates = [cwd] if worktree else [cwd, *cwd.parents]
+                roots[path] = None
+                if cwd.is_dir():
+                    roots[path] = next((p for p in candidates if (p / ".git").exists()), None)
+            except (OSError, RuntimeError, ValueError):
+                roots[path] = None
+        root = roots[path]
+        if root is not None:
+            if root not in states:
+                states[root] = checkout_dirty(root)
+            row["dirty"] = states[root]
 
 
 @lru_cache(maxsize=1024)
@@ -639,8 +679,7 @@ def integration_status(link):
                     and Path(git(original, "rev-parse", "--show-toplevel")).resolve() == Path(original).resolve()
                     and contains_commit(original, tip, git(original, "rev-parse", "HEAD"))):
                 return dict(state="original", commit=tip, target=branch)
-        if last and last != tip and contains_commit(repo, last, tip) and contains_commit(repo, last, target):
-            return dict(state="new", commit=last, target=link["target"])
+        return dict(state="new", commit=tip, target=link["target"])
     except (SessionError, ValueError, OSError):
         pass  # An unavailable checkout cannot establish a current merge.
     return previous
@@ -660,6 +699,23 @@ def integration_badge(info, width=80):
     if state == "new":
         return "+ new commits" if width >= 50 else "+ new"
     return "last merged " + info["commit"][:8] if width >= 66 else "history"
+
+
+def git_badges(row, width=80):
+    info = row.get("integration")
+    badges = []
+    dirty = row.get("dirty")
+    if info and not (dirty and width < 60 and info["state"] == "previous"):
+        label = integration_badge(info, width - (8 if dirty else 0))
+        color = {"merged": "green", "original": "green", "new": "yellow"}.get(info["state"])
+        badges.append((label, color))
+    if dirty:
+        badges.append(("!" if badges and width < 45 else "! dirty", "yellow"))
+    return badges
+
+
+def badge_text(row, width):
+    return " ".join(label for label, _ in git_badges(row, width))
 
 
 def checkout_head(repo, branch, *, allow_detached=False, allow_edits=False):
@@ -2094,17 +2150,20 @@ def agent_commands(argv):
     children = [link for link in links.values() if session_key(link["parent"]) == parent]
     if argv[0] == "children":
         rows = [merge_child_info(link, tabs) for link in sorted(children, key=lambda l: l["name"])]
+        mark_dirty(rows)
         if args.json:
             print(json.dumps(dict(parent=dict(agent=parent[0], id=parent[1]), children=rows)))
             return
         print(f"Direct children of {AGENTS[parent[0]]} {parent[1]}")
         for r in rows:
             status = r["status"] if r["started"] else "Pending"
-            badge = integration_badge(r["integration"])
-            if badge and sys.stdout.isatty() and "NO_COLOR" not in os.environ:
-                color = {"merged": 42, "original": 42, "new": 43}.get(r["integration"]["state"])
-                if color:
-                    badge = f"\033[30;{color}m {badge} \033[0m"
+            labels = []
+            for label, color in git_badges(r):
+                if color and sys.stdout.isatty() and "NO_COLOR" not in os.environ:
+                    code = 42 if color == "green" else 43
+                    label = f"\033[30;{code}m {label} \033[0m"
+                labels.append(label)
+            badge = " ".join(labels)
             print(f'{r["name"]}  [{r["kind"]}]  {AGENTS[r["agent"]]}  {status}  {r["id"]}  {badge}'.rstrip())
         if not rows:
             print("No linked children.")
@@ -2348,7 +2407,7 @@ def interactive_terminal():
 
 
 def list_row(m, W):
-    badge = integration_badge(m.get("integration"), W)
+    badge = badge_text(m, W)
     if badge:
         W -= text_width(badge) + 1
     link = m.get("link")
@@ -2392,7 +2451,7 @@ def tree_row(row, width):
         label = ("[main] " if row.get("main") else "") + row["title"]
     marker = "● " if link or row.get("main") else "○ "
     connector = row["connector"]
-    badge = integration_badge(row.get("integration"), width)
+    badge = badge_text(row, width)
     suffix = " " + badge if badge else ""
     space = width - 10 - text_width(suffix)
     # Leave room for the branch name even in a deeply nested family.
@@ -2500,6 +2559,8 @@ def preview_fields(row):
         fields.append(("Repo state", state))
         branch, state = preview_git(link["worktree"])
     fields.append(("Git branch" if branch else "Git state", state))
+    if row.get("dirty"):
+        fields.append(("Working tree", "Dirty · uncommitted changes"))
     if link:
         parent = link["parent"]
         main = link["main"]
@@ -2517,7 +2578,7 @@ def preview_fields(row):
                 if info["state"] == "original":
                     fields.append(("Original", _short_cwd(link["detached_source"])))
             elif info and info["state"] == "new":
-                fields.append(("Merge state", "New commits since last merge"))
+                fields.append(("Merge state", "New commits outside the target"))
             if link["kind"] == "subtree":
                 fields.append(("Subtree", link["prefix"]))
             if link.get("last_merge"):
@@ -2621,10 +2682,10 @@ def run_interactive(local_rows, load_ancestors=None, *, tabs=None, reload_rows=N
             pass  # Some terminals cannot hide the cursor.
         if tabs:
             stdscr.timeout(1000)
-        refresh_at = time.monotonic() + 3
+        refresh_at = time.monotonic() + 3 if tabs else float("inf")
         notice = ""
         try:
-            curses.init_pair(1, curses.COLOR_BLACK, curses.COLOR_YELLOW)
+            curses.init_pair(1, curses.COLOR_BLACK, curses.COLOR_MAGENTA)
             curses.init_pair(2, curses.COLOR_BLACK, curses.COLOR_CYAN)
             sel_attr = curses.color_pair(1)
             bar_attr = curses.color_pair(2)
@@ -2633,11 +2694,11 @@ def run_interactive(local_rows, load_ancestors=None, *, tabs=None, reload_rows=N
             bar_attr = curses.A_BOLD
         try:
             curses.init_pair(3, curses.COLOR_BLACK, curses.COLOR_GREEN)
-            curses.init_pair(4, curses.COLOR_BLACK, curses.COLOR_MAGENTA)
+            curses.init_pair(4, curses.COLOR_BLACK, curses.COLOR_YELLOW)
             merged_attr = curses.color_pair(3) | curses.A_BOLD
-            new_attr = curses.color_pair(4) | curses.A_BOLD
+            warning_attr = curses.color_pair(4) | curses.A_BOLD
         except (curses.error, ValueError):
-            merged_attr = new_attr = curses.A_BOLD | curses.A_UNDERLINE
+            merged_attr = warning_attr = curses.A_BOLD | curses.A_UNDERLINE
 
         metas = local_rows
         expanded = False
@@ -2669,10 +2730,11 @@ def run_interactive(local_rows, load_ancestors=None, *, tabs=None, reload_rows=N
             top = 0
 
         while True:
-            if tabs and time.monotonic() >= refresh_at:
+            if reload_rows and time.monotonic() >= refresh_at:
                 previous = session_key(metas[sel]) if 0 <= sel < len(metas) else None
                 try:
-                    tabs.poll()
+                    if tabs:
+                        tabs.poll()
                     metas = reload_rows(expanded)
                     if expanded:
                         expanded_rows = metas
@@ -2685,7 +2747,7 @@ def run_interactive(local_rows, load_ancestors=None, *, tabs=None, reload_rows=N
                     sel = positions.get(previous, 0)
                 except (SessionError, OSError) as exc:
                     notice = str(exc)
-                refresh_at = time.monotonic() + 3
+                refresh_at = time.monotonic() + 3 if tabs else float("inf")
             stdscr.erase()
             H, W = stdscr.getmaxyx()
             if H < 8 or W < 40:
@@ -2699,8 +2761,8 @@ def run_interactive(local_rows, load_ancestors=None, *, tabs=None, reload_rows=N
             dirs = "d hide dirs" if directories else "d show dirs"
             header = (f" Tree · t list · {dirs} · {scope}← parent · → child · q quit · Enter resume "
                       if tree else f" t tree · {scope}↑↓ move · q quit · Enter resume · PgUp/PgDn · g/G top/end ")
-            if tabs:
-                header = " Herdr · r refresh ·" + header
+            if reload_rows:
+                header = (" Herdr ·" if tabs else "") + " r refresh ·" + header
             if notice:
                 header = " " + notice
             stdscr.addstr(0, 0, fit_text(header, W - 1, pad=True), bar_attr)
@@ -2714,7 +2776,7 @@ def run_interactive(local_rows, load_ancestors=None, *, tabs=None, reload_rows=N
                 k = stdscr.getch()
                 if k in (ord("q"), 27):
                     return None
-                if k == ord("r") and tabs:
+                if k == ord("r") and reload_rows:
                     refresh_at = 0
                 if k == ord("u") and load_ancestors:
                     toggle_parents()
@@ -2744,12 +2806,15 @@ def run_interactive(local_rows, load_ancestors=None, *, tabs=None, reload_rows=N
                 attr = sel_attr if idx == sel else curses.A_NORMAL
                 marker = "▸" if idx == sel else " "
                 stdscr.addstr(y, 0, fit_text(marker + row, W - 1, pad=True), attr)
-                info = item.get("integration")
-                if info and info["state"] != "previous":
-                    badge = integration_badge(info, width)
-                    # Color the inline badge at its rendered column, including the selection marker.
-                    x = 1 + text_width(row[:row.rindex(badge)])
-                    stdscr.addstr(y, x, badge, new_attr if info["state"] == "new" else merged_attr)
+                badges = git_badges(item, width)
+                if badges:
+                    # Start after the selection marker and preserve each badge's own color.
+                    combined = " ".join(label for label, _ in badges)
+                    x = 1 + text_width(row[:row.rindex(combined)])
+                    for label, color in badges:
+                        if color:
+                            stdscr.addstr(y, x, label, warning_attr if color == "yellow" else merged_attr)
+                        x += text_width(label) + 1
                 if stride == 2:
                     children = idx + 1 < len(metas) and metas[idx + 1]["depth"] > item["depth"]
                     directory = " " * len(status) + tree_directory(item, children, W - 2 - len(status))
@@ -2815,7 +2880,7 @@ def run_interactive(local_rows, load_ancestors=None, *, tabs=None, reload_rows=N
             notice = ""
             if k in (ord("q"), 27):
                 return None
-            elif k == ord("r") and tabs:
+            elif k == ord("r") and reload_rows:
                 refresh_at = 0
                 continue
             elif k == ord("u") and load_ancestors:

@@ -286,7 +286,7 @@ class Bridge:
                     kind=link.get("kind") or ("main" if r.get("main") else "session"),
                     depth=r["depth"], connector=r["connector"], cwd=r.get("cwd") or "",
                     status=tabs.status(r), merged=link.get("last_merge", "")[:8],
-                    integration=r.get("integration"),
+                    integration=r.get("integration"), dirty=r.get("dirty"),
                     pending=bool(r.get("pending")), short=s.short_id(r)))
             return dict(rows=result)
         row = self.rows.get(required(req, "id"))
