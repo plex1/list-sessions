@@ -398,6 +398,14 @@ session references, and the working directory and Git context. The picker
 doesn't copy the full transcript across agents. Both agents can still read
 files according to their own permissions.
 
+If Herdr reports the source as **Working** or **Blocked** during a cross-agent
+`f`, `b` or `s`, press **`y`** to continue or **`n`** to cancel. On Android,
+answer `y` and press Enter in the new workflow terminal. The source keeps
+running. Its temporary fork can miss work in progress, so check the handover
+preview before sharing it. The usual Git checks still apply, including the
+clean checkout requirement for worktrees. A busy agent still blocks a
+merge (`m`). Retry it when both agents are idle.
+
 With `n`, the picker skips the handover on creation even if you switch agents.
 It stores the parent link locally. Claude opens directly, while Codex uses
 one short setup turn to obtain a new thread ID. This turn can count toward usage.

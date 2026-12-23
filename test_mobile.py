@@ -3,7 +3,7 @@ import json
 import os
 from pathlib import Path
 import runpy
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from test_list_sessions import SessionFixture
 from test_herdr import pane
@@ -168,6 +168,21 @@ class MobileTests(SessionFixture):
         self.assertEqual(job.stat().st_mode & 0o777, 0o600)
         terminal, action, ref = json.loads(job.read_text())
         self.assertEqual((terminal, action, ref["child_agent"]), ("term_2", "branch", "codex"))
+
+    def test_busy_handover_asks_in_mobile_terminal_before_starting(self):
+        self.panes[0]["agent_status"] = "working"
+        self.ask("tree", cwd=str(self.repo))
+        for answer in ("", "y"):
+            self.ask("launch", id=self.parent["id"], action="fork", child="codex")
+            job, = (s.state_dir() / "herdr").glob("*.job")
+            action = Mock()
+            with patch.dict(os.environ, HERDR_PANE_ID="w1:p2", HERDR_TAB_ID="w1:t2", HERDR_WORKSPACE_ID="w1"), \
+                    patch("builtins.input", return_value=answer) as prompt, \
+                    patch.dict(s.run_herdr_job.__globals__, session_action=action):
+                s.run_herdr_job(job.stem)
+                prompt.assert_called_once()
+                self.assertEqual(action.call_count, int(answer == "y"))
+            self.panes.pop()
 
     def test_occupant_guard_and_prompt_routing(self):
         target = dict(pane="w1:p1", terminal="term_1", session=self.parent["id"], agent="claude")

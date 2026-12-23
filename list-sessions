@@ -40,6 +40,8 @@ m asks the child for a handover before the parent reviews and merges the work.
 P changes a child's parent within its session tree. Enter previews, y confirms.
 Press a to switch the child agent (Claude or Codex) for n, f, b or s.
 Cross-agent handovers require confirmation. Independent sessions skip this on creation.
+In Herdr, press y to continue a cross-agent f, b or s from a busy source.
+The handover may miss work in progress. Merges still require idle agents.
 Enter resumes the original agent and m always returns to the recorded parent.
 For b and s, choose a repository or submodule before entering the name.
 Choose the worktree location with Enter (external), i (internal .worktrees/),
@@ -1715,7 +1717,7 @@ class Herdr:
         else:
             herdr("tab", "focus", pane["tab_id"])
 
-    def dispatch(self, action, row):
+    def dispatch(self, action, row, *, confirm_busy=None):
         self.poll()
         pane = self.panes.get(session_key(row))
         if action == "resume" and pane:
@@ -1728,14 +1730,21 @@ class Herdr:
             self.idle_parent(row["link"]["parent"])
         if row.get("pending") and action != "resume":
             raise SessionError("Start the pending session with Enter first.")
-        if pane and pane.get("agent_status") in ("working", "blocked") and (
-                action == "merge" or (action != "independent" and row.get("child_agent") != owner(row))):
-            raise SessionError("Wait for the source agent to finish before requesting a handover.")
-
         # Only the new tab receives the command. Never type a shell command into
         # an existing pane. Keep prompts and handovers out of argv and shell history.
         fields = ("agent", "id", "project", "cwd", "cwds", "preferred_repo", "child_agent", "pending")
         ref = {k: row[k] for k in fields if k in row}
+        status = pane.get("agent_status") if pane else None
+        if status in ("working", "blocked"):
+            if action == "merge":
+                raise SessionError(f"Child agent is {status}. Wait until it is idle before merging.")
+            if action in ("fork", *WORKTREE_KINDS) and row.get("child_agent", owner(row)) != owner(row):
+                if self.remote:
+                    # The phone answers prompts in the new workflow terminal.
+                    ref["busy_source"] = status
+                elif confirm_busy is None or not confirm_busy(status):
+                    raise SessionError("Handover cancelled. No new tab opened.")
+
         token = uuid.uuid4().hex
         job = self.marker.parent / (token + ".job")
         job.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -2022,6 +2031,10 @@ def run_herdr_job(token):
                 if owner(row) == "codex" else parse(path, keep_prompts=12))
         row["dialogue"] = meta["dialogue"] if meta else []
     try:
+        if row.get("busy_source"):
+            print(f'Source is {row["busy_source"]}. The handover may miss work in progress.')
+            if input(f"Continue with this {action} anyway? [y/N] ").strip().lower() != "y":
+                return
         session_action(action, row, worker=worker)
     finally:
         worker.marker.unlink(missing_ok=True)
@@ -2999,6 +3012,16 @@ def run_interactive(local_rows, load_ancestors=None, *, tabs=None, reload_rows=N
         child_agent = None
         sel, top = 0, 0
 
+        def confirm_busy(status):
+            # Keep the selected source and destination fixed while awaiting a key.
+            prompt = f" Source {status} · y continue · n cancel"
+            stdscr.addstr(0, 0, fit_text(prompt, W - 1, pad=True), warning_attr)
+            stdscr.addstr(H - 1, 0, fit_text(" Handover may miss work in progress.", W - 1, pad=True), warning_attr)
+            stdscr.refresh()
+            while (key := stdscr.getch()) == -1:
+                pass
+            return key in (ord("y"), ord("Y"))
+
         def toggle_parents():
             nonlocal expanded, expanded_rows, metas, positions, sel, top, child_agent
             previous = session_key(metas[sel]) if metas else None
@@ -3224,7 +3247,7 @@ def run_interactive(local_rows, load_ancestors=None, *, tabs=None, reload_rows=N
                 if not tabs:
                     return action, chosen
                 try:
-                    tabs.dispatch(action, chosen)
+                    tabs.dispatch(action, chosen, confirm_busy=confirm_busy)
                     child_agent = None
                     refresh_at = 0
                 except (SessionError, OSError) as exc:

@@ -295,6 +295,43 @@ class HerdrTests(base.SessionFixture):
         self.assertTrue(any("Working" in line and "○" in line for line in drawn))
         self.assertGreaterEqual(sum("📁" in line for line in drawn), 2)
 
+    def test_picker_busy_handover_requires_one_explicit_confirmation_per_action(self):
+        self.panes.append(pane(3, self.parent, "working"))
+        screen = Mock()
+        screen.getmaxyx.return_value = (24, 40)
+        # Cancel a branch, accept after a refresh timeout, then cancel a fork.
+        screen.getch.side_effect = [*map(ord, "abnb"), -1, *map(ord, "yaf"), 10, ord("q")]
+        with patch("sys.stdin.isatty", return_value=True), patch("sys.stdout.isatty", return_value=True), \
+                patch.object(curses, "wrapper", lambda draw: draw(screen)), patch.object(curses, "curs_set"):
+            sessions.run_interactive(self.rows(), tabs=sessions.Herdr())
+        warnings = [c.args[2] for c in screen.addstr.call_args_list if "Source working" in c.args[2]]
+        self.assertEqual(len(warnings), 3)
+        self.assertIn("y continue · n cancel", warnings[0])
+        self.assertEqual([c[2] for c in self.calls if c[:2] == ("pane", "run")], ["w1:p2"])
+        job, = (sessions.state_dir() / "herdr").glob("*.job")
+        terminal, action, ref = json.loads(job.read_text())
+        self.assertEqual((terminal, action, ref["child_agent"]), ("term_2", "branch", "codex"))
+        self.assertNotIn("busy_source", ref)
+
+    def test_busy_override_is_only_for_cross_agent_child_creation(self):
+        link = sessions.new_link(self.parent, "fork", "tests")
+        self.panes.append(pane(3, link["child"], "blocked"))
+        tabs = sessions.Herdr()
+        confirm = Mock(return_value=True)
+        row = dict(link["child"], link=link, child_agent="codex")
+        with self.assertRaisesRegex(sessions.SessionError, "blocked"):
+            tabs.dispatch("merge", row, confirm_busy=confirm)
+        with self.assertRaisesRegex(sessions.SessionError, "cancelled"):
+            tabs.dispatch("subtree", row)
+        self.assertTrue(all(c == ("pane", "list") for c in self.calls))
+        tabs.dispatch("fork", dict(row, child_agent="claude"), confirm_busy=confirm)
+        tabs.dispatch("independent", row, confirm_busy=confirm)
+        confirm.assert_not_called()
+        for action in ("fork", "branch", "subtree"):
+            tabs.dispatch(action, row, confirm_busy=confirm)
+            confirm.assert_called_once_with("blocked")
+            confirm.reset_mock()
+
     def test_busy_parent_never_receives_merge(self):
         self.panes.append(pane(2, self.parent, "working"))
         link = sessions.new_link(self.parent, "independent", "tests")
