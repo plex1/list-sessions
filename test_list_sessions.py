@@ -384,7 +384,7 @@ class GitTests(GitFixture):
         sessions.git(source, "merge", "--ff-only", tip)
         row = self.rows(parent)[1]
         self.assertEqual(row["integration"], dict(state="original", target="sessions/main", commit=tip))
-        self.assertIn("✓ in sessions/main", sessions.tree_row(row, 80))
+        self.assertIn("fix [branch] ✓ in sessions/main", sessions.tree_row(row, 80))
         self.assertEqual(dict(sessions.preview_fields(row))["Merge into"], link["target"])
         self.assertEqual(sessions.load_links()[row["id"]], link)
         self.assertEqual(sessions.git(link["repo"], "rev-parse", "HEAD"), link["base"])
@@ -409,6 +409,10 @@ class GitTests(GitFixture):
         drawn = [c.args for c in screen.addstr.call_args_list if c.args[0] == 2]
         self.assertTrue(any(c[2].startswith("▸") and c[3] == 1 for c in drawn))
         self.assertEqual(sum(c[2].startswith("✓ merged") and c[3] == (3 | curses.A_BOLD) for c in drawn), 3)
+        tree_line, badge = drawn[-2:]
+        self.assertIn("feature [branch] ✓ merged", tree_line[2])
+        self.assertEqual(badge[1], tree_line[2].index("✓ merged"))
+        self.assertTrue(tree_line[2].endswith(sessions.short_id(rows[1])))
 
     def test_reparent_nested_branch_then_merge_directly(self):
         parent = self.create(self.parent, "branch", "noflowy")

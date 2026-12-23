@@ -2400,8 +2400,8 @@ def tree_row(row, width):
     if len(connector) > guide_width:
         connector = "…" + connector[-guide_width:]
     agent = f"[{AGENTS[owner(row)]}] " if space >= 24 else ""
-    line = connector + marker + agent + label
-    return fit_text(line, space, pad=True) + suffix + "  " + short_id(row)
+    line = fit_text(connector + marker + agent + label, space) + suffix
+    return fit_text(line, width - 10, pad=True) + "  " + short_id(row)
 
 
 def cell_width(c):
@@ -2747,7 +2747,8 @@ def run_interactive(local_rows, load_ancestors=None, *, tabs=None, reload_rows=N
                 info = item.get("integration")
                 if info and info["state"] != "previous":
                     badge = integration_badge(info, width)
-                    x = W - 1 - text_width(badge) - (10 if tree else 0)
+                    # Color the inline badge at its rendered column, including the selection marker.
+                    x = 1 + text_width(row[:row.rindex(badge)])
                     stdscr.addstr(y, x, badge, new_attr if info["state"] == "new" else merged_attr)
                 if stride == 2:
                     children = idx + 1 < len(metas) and metas[idx + 1]["depth"] > item["depth"]
