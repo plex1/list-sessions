@@ -214,16 +214,27 @@ parent and `→` to the first child. Use `↑` and `↓` to visit other branches
 ```text
 ● [Claude] [main] Improve compiler performance       c209a7c7
 ├──● [Codex] parser [subtree src/parser]             019ac156
-│  └──● [Codex] fast-path [branch] · merged c3df029e 019b1312
+│  └──● [Codex] fast-path [branch] ✓ merged c3df029e 019b1312
 └──● [Claude] review [fork]                          bd4c5b97
 ○ [Codex] Standalone session                         019c0ff3
 ```
 
-Lines show the session relationships recorded by this picker. Merged
-branches remain visible. The ID after `merged` is the last child commit
-verified in the target history. The parent merge commit has its own ID.
-If you add more commits to the child, the marker still refers to the
-previously merged commit. Conversation-only merges have no Git marker.
+Lines show the session relationships recorded by this picker. In both
+views the yellow bar marks the selection. Git badges stay visible on that
+bar and are separate from the agent's live status.
+
+- A green **✓ merged** means the recorded target contains the current
+  child tip. The hash identifies that child commit. This also detects
+  fast-forwards and manual merges. A fresh branch at its base has no badge.
+- A green **✓ in sessions/main** means the original checkout contains the
+  tip on the named branch while the separate integration target does not.
+  Check **Merge into** before pressing `m`. The badge never retargets a merge.
+- **+ new commits** marks work added after a previously verified merge.
+  **Last merged** is historical when the current merge cannot be confirmed.
+  The preview retains the last verified hash.
+
+These checks use commit ancestry. They do not detect equivalent changes
+from squashes or cherry-picks. Conversation-only merges have no Git badge.
 
 Press `d` in the tree to see which sessions share files. For example,
 `architecture-review` is a fork in the same worktree as `to-mlir`.

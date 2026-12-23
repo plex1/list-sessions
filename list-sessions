@@ -560,6 +560,8 @@ def interactive_rows(projects, show_all=False, *, local_dir=None, repo=None, cod
                              last=None, n=0, prompts=[], _span="?", _idle="?")
         row = rows[sid]
         row["link"] = link
+        if not row.get("pending"):
+            row["integration"] = integration_status(link)
         parent = session_key(link["parent"])
         if parent in rows or parent in related:
             children.setdefault(parent, []).append(row)
@@ -602,6 +604,62 @@ def git(cwd, *args):
     if proc.returncode:
         raise SessionError(proc.stderr.strip() or f"git {args[0]} failed in {cwd}")
     return proc.stdout.strip()
+
+
+@lru_cache(maxsize=1024)
+def contains_commit(repo, tip, head):
+    # Only cache immutable commit pairs. Read branch refs on every picker refresh.
+    return git(repo, "merge-base", tip, head) == tip
+
+
+def integration_status(link):
+    """Read Git ancestry without changing the recorded target or merge receipt."""
+    if link["kind"] not in WORKTREE_KINDS:
+        return None
+    last = link.get("last_merge")
+    previous = dict(state="previous", commit=last, target=link["target"]) if last else None
+    repo = link["repo"]
+    try:
+        root, tip, target = git(repo, "rev-parse", "--show-toplevel",
+                                "refs/heads/" + link["branch"],
+                                "refs/heads/" + link["target"]).splitlines()
+        if Path(root).resolve() != Path(repo).resolve():
+            return previous
+        # A new branch (including a rejoined subtree split) already shares its base.
+        if tip == link["base"] or not contains_commit(repo, link["base"], tip):
+            return previous
+        if contains_commit(repo, tip, target):
+            return dict(state="merged", commit=tip, target=link["target"])
+        # Older detached submodule sessions used a separate integration worktree.
+        # The user may have integrated directly into the original checkout instead.
+        original = link.get("detached_source")
+        if original:
+            branch = git(original, "branch", "--show-current")
+            if (branch and branch != link["branch"]
+                    and Path(git(original, "rev-parse", "--show-toplevel")).resolve() == Path(original).resolve()
+                    and contains_commit(original, tip, git(original, "rev-parse", "HEAD"))):
+                return dict(state="original", commit=tip, target=branch)
+        if last and last != tip and contains_commit(repo, last, tip) and contains_commit(repo, last, target):
+            return dict(state="new", commit=last, target=link["target"])
+    except (SessionError, ValueError, OSError):
+        pass  # An unavailable checkout cannot establish a current merge.
+    return previous
+
+
+def integration_badge(info, width=80):
+    if not info:
+        return ""
+    state = info["state"]
+    if state == "merged":
+        return "✓ merged " + info["commit"][:8] if width >= 66 else "✓ merged" if width >= 43 else "✓"
+    if state == "original":
+        target = info["target"]
+        if width < 43:
+            return "✓ in…" if width >= 34 else "↗"
+        return "✓ in " + fit_text(target, min(24, width - 34), tail=True)
+    if state == "new":
+        return "+ new commits" if width >= 50 else "+ new"
+    return "last merged " + info["commit"][:8] if width >= 66 else "history"
 
 
 def checkout_head(repo, branch, *, allow_detached=False, allow_edits=False):
@@ -1903,9 +1961,11 @@ def agent_parent(explicit, links, tabs):
 
 def merge_child_info(link, tabs):
     child = link["child"]
+    started = transcript(child).is_file()
     return dict(name=link["name"], kind=link["kind"], agent=owner(child), id=child["id"],
                 cwd=child["cwd"], status=tabs.status(child) if tabs else "Unknown",
-                started=transcript(child).is_file(), last_merge=link.get("last_merge"))
+                started=started, last_merge=link.get("last_merge"),
+                integration=integration_status(link) if started else None)
 
 
 def check_agent_child(link, tabs):
@@ -2040,8 +2100,12 @@ def agent_commands(argv):
         print(f"Direct children of {AGENTS[parent[0]]} {parent[1]}")
         for r in rows:
             status = r["status"] if r["started"] else "Pending"
-            merged = " · merged " + r["last_merge"][:12] if r["last_merge"] else ""
-            print(f'{r["name"]}  [{r["kind"]}]  {AGENTS[r["agent"]]}  {status}  {r["id"]}{merged}')
+            badge = integration_badge(r["integration"])
+            if badge and sys.stdout.isatty() and "NO_COLOR" not in os.environ:
+                color = {"merged": 42, "original": 42, "new": 43}.get(r["integration"]["state"])
+                if color:
+                    badge = f"\033[30;{color}m {badge} \033[0m"
+            print(f'{r["name"]}  [{r["kind"]}]  {AGENTS[r["agent"]]}  {status}  {r["id"]}  {badge}'.rstrip())
         if not rows:
             print("No linked children.")
         return
@@ -2284,6 +2348,9 @@ def interactive_terminal():
 
 
 def list_row(m, W):
+    badge = integration_badge(m.get("integration"), W)
+    if badge:
+        W -= text_width(badge) + 1
     link = m.get("link")
     label = "[main] " if m.get("main") else ""
     if link:
@@ -2297,9 +2364,16 @@ def list_row(m, W):
     if W < 84:
         prefix = short_id(m) + "  "
         title_w = max(16, W - len(prefix) - cwd_w - 5)
-    label = f"[{AGENTS[owner(m)]}] " + label
+    if W >= 40:
+        label = f"[{AGENTS[owner(m)]}] " + label
+    if badge and W < 60:
+        title_w = W - len(prefix)
+        cwd_w = 0
     title = (label + m["title"])[:title_w].ljust(title_w)
-    return prefix + title + "  " + cwd[-cwd_w:]  # path tail = the distinguishing part
+    line = prefix + title + ("  " + cwd[-cwd_w:] if cwd_w else "")
+    if badge:
+        return fit_text(line, W, pad=True) + " " + badge
+    return line
 
 
 def tree_row(row, width):
@@ -2312,45 +2386,50 @@ def tree_row(row, width):
         label = f'{link["name"]} [{kind}]'
         if row.get("pending"):
             label += " · pending"
-        elif link.get("last_merge"):
-            label += " · merged " + link["last_merge"][:8]
         if not row["depth"]:
             label += " · parent missing"
     else:
         label = ("[main] " if row.get("main") else "") + row["title"]
     marker = "● " if link or row.get("main") else "○ "
     connector = row["connector"]
-    space = width - 10
+    badge = integration_badge(row.get("integration"), width)
+    suffix = " " + badge if badge else ""
+    space = width - 10 - text_width(suffix)
     # Leave room for the branch name even in a deeply nested family.
     guide_width = max(3, (space - 24) // 3 * 3)
     if len(connector) > guide_width:
         connector = "…" + connector[-guide_width:]
-    line = connector + marker + f"[{AGENTS[owner(row)]}] " + label
-    if len(line) > space:
-        line = line[:space - 1] + "…"
-    return f'{line:<{space}}  {short_id(row)}'
+    agent = f"[{AGENTS[owner(row)]}] " if space >= 24 else ""
+    line = connector + marker + agent + label
+    return fit_text(line, space, pad=True) + suffix + "  " + short_id(row)
+
+
+def cell_width(c):
+    if unicodedata.combining(c):
+        return 0
+    return 2 if unicodedata.east_asian_width(c) in ("F", "W") else 1
+
+
+def text_width(text):
+    return sum(map(cell_width, text))
 
 
 def fit_text(text, width, *, tail=False, pad=False):
     """Keep paths and wide glyphs within a terminal row."""
     text = "".join(c if c.isprintable() else " " for c in text)
-
-    def cells(c):
-        if unicodedata.combining(c):
-            return 0
-        return 2 if unicodedata.east_asian_width(c) in ("F", "W") else 1
-
-    length = sum(map(cells, text))
+    length = text_width(text)
     if length <= width:
         return text + " " * (width - length) if pad else text
     remaining = width - 1
     part = []
     for c in reversed(text) if tail else text:
-        remaining -= cells(c)
-        if remaining < 0:
+        size = cell_width(c)
+        if size > remaining:
             break
+        remaining -= size
         part.append(c)
-    return "…" + "".join(reversed(part)) if tail else "".join(part) + "…"
+    clipped = "…" + "".join(reversed(part)) if tail else "".join(part) + "…"
+    return clipped + " " * remaining if pad else clipped
 
 
 def fit_path(path, width):
@@ -2432,6 +2511,13 @@ def preview_fields(row):
             if link["branch"] != branch:
                 fields.append(("Expected", link["branch"]))
             fields.extend([("Merge into", link["target"]), ("Merge folder", _short_cwd(link["repo"]))])
+            info = row.get("integration")
+            if info and info["state"] in ("merged", "original"):
+                fields.append(("Included in", f'{info["target"]} · {info["commit"][:12]}'))
+                if info["state"] == "original":
+                    fields.append(("Original", _short_cwd(link["detached_source"])))
+            elif info and info["state"] == "new":
+                fields.append(("Merge state", "New commits since last merge"))
             if link["kind"] == "subtree":
                 fields.append(("Subtree", link["prefix"]))
             if link.get("last_merge"):
@@ -2545,6 +2631,13 @@ def run_interactive(local_rows, load_ancestors=None, *, tabs=None, reload_rows=N
         except (curses.error, ValueError):
             sel_attr = curses.A_REVERSE
             bar_attr = curses.A_BOLD
+        try:
+            curses.init_pair(3, curses.COLOR_BLACK, curses.COLOR_GREEN)
+            curses.init_pair(4, curses.COLOR_BLACK, curses.COLOR_MAGENTA)
+            merged_attr = curses.color_pair(3) | curses.A_BOLD
+            new_attr = curses.color_pair(4) | curses.A_BOLD
+        except (curses.error, ValueError):
+            merged_attr = new_attr = curses.A_BOLD | curses.A_UNDERLINE
 
         metas = local_rows
         expanded = False
@@ -2645,11 +2738,17 @@ def run_interactive(local_rows, load_ancestors=None, *, tabs=None, reload_rows=N
                 idx = top + i
                 item = metas[idx]
                 status = f" {tabs.status(item):<7} " if tabs else ""
-                row = status + (tree_row(item, W - 2 - len(status)) if tree else list_row(item, W - len(status)))
+                width = W - 2 - len(status)
+                row = status + (tree_row(item, width) if tree else list_row(item, width))
                 y = 1 + i * stride
                 attr = sel_attr if idx == sel else curses.A_NORMAL
                 marker = "▸" if idx == sel else " "
                 stdscr.addstr(y, 0, fit_text(marker + row, W - 1, pad=True), attr)
+                info = item.get("integration")
+                if info and info["state"] != "previous":
+                    badge = integration_badge(info, width)
+                    x = W - 1 - text_width(badge) - (10 if tree else 0)
+                    stdscr.addstr(y, x, badge, new_attr if info["state"] == "new" else merged_attr)
                 if stride == 2:
                     children = idx + 1 < len(metas) and metas[idx + 1]["depth"] > item["depth"]
                     directory = " " * len(status) + tree_directory(item, children, W - 2 - len(status))

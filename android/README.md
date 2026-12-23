@@ -104,7 +104,12 @@ interactive multi-factor prompts.
   approvals, blank answers, navigation and interrupts. Read the prompt first.
   Tapping **Tabs** or disconnecting keeps the remote processes running.
 - **Sessions** shows Claude and Codex history grouped by parent, including
-  branch names and verified merges. Search by name, ID or directory. **Folder**
+  branch names and Git integration badges. Green **✓ MERGED** rows have
+  the current child commit in the recorded target. **✓ IN** names the
+  branch in the original checkout if it contains the commit instead.
+  **+ NEW COMMITS** means the child moved ahead after a verified merge.
+  The idle or working indicator stays separate. Tap **Refresh** after a merge.
+  Search by name, ID, directory or badge text. **Folder**
   limits results to a project and can include parent sessions that visited
   that checkout. **Refresh** reloads the tree after a workflow.
 - Select a session and choose **Open session** to return to its running pane

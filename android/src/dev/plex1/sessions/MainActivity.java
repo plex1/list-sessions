@@ -446,20 +446,36 @@ public class MainActivity extends Ui {
         for(int i=0;i<rows.length();i++){
             JSONObject r=rows.optJSONObject(i);
             String id=r.optString("id"),name=r.optString("name"),kind=r.optString("kind"),cwd=r.optString("cwd");
-            if(!(name+" "+id+" "+kind+" "+cwd).toLowerCase(Locale.ROOT).contains(filter))continue;
+            JSONObject integration=r.optJSONObject("integration");
+            String mergeState=integration==null?"":integration.optString("state");
+            String target=integration==null?"":integration.optString("target");
+            String hash=integration==null?r.optString("merged"):integration.optString("commit");
+            boolean included=mergeState.equals("merged")||mergeState.equals("original");
+            String badgeText=included?(mergeState.equals("original")?"✓ IN "+target:"✓ MERGED"):
+                mergeState.equals("new")?"+ NEW COMMITS":hash.isEmpty()?"":"LAST MERGED";
+            if(!(name+" "+id+" "+kind+" "+cwd+" "+badgeText+" "+target+" "+hash)
+                    .toLowerCase(Locale.ROOT).contains(filter))continue;
             count++;
             int depth=Math.min(4,r.optInt("depth"));
             LinearLayout item=box(false);item.setPadding(dp(12+depth*13),dp(13),dp(10),dp(13));
             if(kind.equals("main"))item.setBackground(bg(CARD,12,0));
+            if(included)item.setBackground(bg(0xff102924,12,0xff255247));
             LinearLayout first=box(true);
-            TextView t=label((depth>0?"↳  ":"")+name,16,TEXT,true);
+            TextView t=label((depth>0?"↳  ":"")+name,16,included?GREEN:TEXT,true);
             t.setMaxLines(2);t.setEllipsize(android.text.TextUtils.TruncateAt.END);first.addView(t,flex());
             String st=r.optString("status").toLowerCase(Locale.ROOT);
             TextView live=label("● "+st,12,tint(st),true);
             sessionBadges.put(id,live);gap(first,5);first.addView(live);
             item.addView(first);gap(item,6);
-            String hash=r.optString("merged");
-            String meta=r.optString("agent")+"  ·  "+kind+"  ·  "+r.optString("short")+(hash.isEmpty()?"":"  ·  merged "+hash);
+            if(!badgeText.isEmpty()){
+                boolean newer=mergeState.equals("new");
+                int color=included?GREEN:newer?LILAC:DIM;
+                String shortHash=hash.substring(0,Math.min(hash.length(),8));
+                TextView badge=label(badgeText+(newer?"":"  ·  "+shortHash),13,BG,true);
+                badge.setBackground(bg(color,7,0));pad(badge,9,5);
+                item.addView(badge,size(-2,-2));gap(item,7);
+            }
+            String meta=r.optString("agent")+"  ·  "+kind+"  ·  "+r.optString("short");
             item.addView(label(meta,12,r.optString("agent").equals("codex")?BLUE:AMBER,true));
             gap(item,5);item.addView(path(cwd));click(item,()->details(r));list.addView(item);
             View line=new View(this);line.setBackgroundColor(LINE);list.addView(line,size(-1,dp(1)));

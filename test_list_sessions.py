@@ -346,6 +346,70 @@ class GitFixture(SessionFixture):
 
 
 class GitTests(GitFixture):
+    def test_merge_badge_tracks_current_tip_and_keeps_history_separate(self):
+        link = self.create(self.parent, "branch", "very-long-name-for-some-development")
+        self.assertIsNone(self.rows()[1]["integration"])
+        child = Path(link["worktree"])
+        (child / "readme").write_text("new\n")
+        sessions.git(child, "commit", "-qam", "change")
+        tip = sessions.git(child, "rev-parse", "HEAD")
+        self.assertIsNone(self.rows()[1]["integration"])
+        sessions.git(self.repo, "merge", "--ff-only", tip)
+        row = self.rows()[1]
+        self.assertEqual(row["integration"], dict(state="merged", target="main", commit=tip))
+        self.assertNotIn("last_merge", sessions.load_links()[row["id"]])
+        for width in (29, 48, 70, 120):
+            for render in (sessions.tree_row, sessions.list_row):
+                line = render(row, width)
+                self.assertEqual(sessions.text_width(line), width)
+                self.assertIn("✓", line)
+        sessions.verify_merge(link, tip)
+        (child / "readme").write_text("newer\n")
+        sessions.git(child, "commit", "-qam", "follow-up")
+        row = self.rows()[1]
+        self.assertEqual(row["integration"]["state"], "new")
+        self.assertIn("new commits", sessions.tree_row(row, 80))
+        self.assertNotIn("✓", sessions.list_row(row, 80))
+        self.assertEqual(dict(sessions.preview_fields(row))["Last merged"], tip[:12])
+
+    def test_original_checkout_badge_does_not_retarget_detached_merge(self):
+        _, source = self.detached_submodule()
+        parent = self.session_visiting(source)
+        link = self.create(parent, "branch", "fix")
+        child = Path(link["worktree"])
+        (child / "readme").write_text("fix\n")
+        sessions.git(child, "commit", "-qam", "fix")
+        tip = sessions.git(child, "rev-parse", "HEAD")
+        sessions.git(source, "switch", "-c", "sessions/main")
+        sessions.git(source, "merge", "--ff-only", tip)
+        row = self.rows(parent)[1]
+        self.assertEqual(row["integration"], dict(state="original", target="sessions/main", commit=tip))
+        self.assertIn("✓ in sessions/main", sessions.tree_row(row, 80))
+        self.assertEqual(dict(sessions.preview_fields(row))["Merge into"], link["target"])
+        self.assertEqual(sessions.load_links()[row["id"]], link)
+        self.assertEqual(sessions.git(link["repo"], "rev-parse", "HEAD"), link["base"])
+
+    def test_green_merge_badge_does_not_hide_yellow_selection(self):
+        import curses
+        from unittest.mock import Mock
+        link = self.create(self.parent, "branch", "feature")
+        child = Path(link["worktree"])
+        (child / "readme").write_text("test\n")
+        sessions.git(child, "commit", "-qam", "change")
+        sessions.git(self.repo, "merge", "--ff-only", link["branch"])
+        rows = self.rows()
+        screen = Mock()
+        screen.getmaxyx.return_value = (32, 80)
+        screen.getch.side_effect = map(ord, "jtq")
+        with patch("sys.stdin.isatty", return_value=True), patch("sys.stdout.isatty", return_value=True), \
+                patch.object(curses, "wrapper", lambda draw: draw(screen)), patch.object(curses, "curs_set"), \
+                patch.object(curses, "init_pair") as init, patch.object(curses, "color_pair", side_effect=lambda n:n):
+            sessions.run_interactive(rows)
+        init.assert_any_call(3, curses.COLOR_BLACK, curses.COLOR_GREEN)
+        drawn = [c.args for c in screen.addstr.call_args_list if c.args[0] == 2]
+        self.assertTrue(any(c[2].startswith("▸") and c[3] == 1 for c in drawn))
+        self.assertEqual(sum(c[2].startswith("✓ merged") and c[3] == (3 | curses.A_BOLD) for c in drawn), 3)
+
     def test_reparent_nested_branch_then_merge_directly(self):
         parent = self.create(self.parent, "branch", "noflowy")
         sessions.git(parent["worktree"], "commit", "-qm", "remove flowy", "--allow-empty")
