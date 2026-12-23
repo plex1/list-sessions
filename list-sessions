@@ -14,6 +14,11 @@ Usage:
     list-sessions -i | --interactive  # browse, fork, branch, split subtrees and merge
     list-sessions -ai            # browse all projects interactively (-a -i)
     list-sessions -i --no-herdr  # open the agent in this terminal and exit as usual
+    list-sessions children [--json]  # direct children of the calling agent
+    list-sessions merge NAME --preview  # inspect the local plan
+    list-sessions merge NAME          # request a handover, then review in this parent
+    list-sessions merge NAME --apply TOKEN   # apply the reviewed plan
+    list-sessions merge NAME --verify TOKEN  # record after testing
     list-sessions --wait-for parent  # wake this Herdr agent when its parent is idle
     list-sessions --wait-for NAME    # alternatively use a linked name, session ID or pane ID
     list-sessions --wait-status      # inspect this agent's background wait
@@ -1496,15 +1501,15 @@ def wait_target(tabs, selector):
 
 
 @contextmanager
-def wait_lock(path):
-    # A cancellation and a wake-up must not both succeed.
+def job_lock(path):
+    # Serialize changes to one wait or one child merge across CLI processes.
     import fcntl
     with path.with_suffix(".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         yield
 
 
-def save_wait(path, job):
+def save_job(path, job):
     with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False) as stream:
         json.dump(job, stream)
     os.replace(stream.name, path)
@@ -1530,7 +1535,7 @@ def watch_idle(terminal, token):
     path = tab_state(terminal).parent / "waits" / terminal
     since = None
     while True:
-        with wait_lock(path):
+        with job_lock(path):
             job = json.loads(path.read_text())
             if job["token"] != token or job["state"] != "waiting":
                 return
@@ -1544,7 +1549,7 @@ def watch_idle(terminal, token):
                 time.sleep(2)
                 continue
             outcome = None
-        with wait_lock(path):
+        with job_lock(path):
             current = json.loads(path.read_text())
             if current["token"] != token or current["state"] != "waiting":
                 return
@@ -1555,7 +1560,7 @@ def watch_idle(terminal, token):
                     outcome = "wake sent"
                 except SessionError as exc:
                     outcome = f"delivery unconfirmed: {exc}"
-            save_wait(path, dict(current, state=outcome))
+            save_job(path, dict(current, state=outcome))
         return
 
 
@@ -1571,7 +1576,7 @@ def agent_wait(args):
     caller = wait_endpoint(tabs, tabs.current_key)
     path = tabs.marker.parent / "waits" / tabs.marker.name
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with wait_lock(path):
+    with job_lock(path):
         job = json.loads(path.read_text()) if path.exists() else None
         if job and job["caller"] != caller:
             job = None
@@ -1590,13 +1595,13 @@ def agent_wait(args):
                 cwd=path.parent, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL, start_new_session=True)
             job = dict(token=token, pid=proc.pid, state="waiting", caller=caller, target=target)
-            save_wait(path, job)
+            save_job(path, job)
         elif not job:
             print("No wait for this session.")
             return
         elif args[0] == "--cancel-wait" and job["state"] == "waiting":
             job["state"] = "cancelled"
-            save_wait(path, job)
+            save_job(path, job)
         target = job["target"]
         print(f'{job["state"]} · {AGENTS[owner(target)]} {short_id(target)} · {target["pane"]}')
 
@@ -1836,7 +1841,7 @@ def apply_reparent(link, proposed, tabs=None):
         save_link(updated)
 
 
-def child_handover(link, plan, worker=None):
+def child_handover(link, plan, worker=None, *, temporary=False):
     """Resume the child for one tool-free turn before launching the parent."""
     child = link["child"]
     task = f'Prepare a development handover for session {link["name"]}. '
@@ -1855,10 +1860,10 @@ def child_handover(link, plan, worker=None):
         "Distinguish completed work from proposals. Mark missing evidence as unknown. "
         "Do not edit files, run commands, perform a merge or include credentials."
     )
-    return agent_summary(child, task, temporary=worker is not None)
+    return agent_summary(child, task, temporary=temporary or worker is not None)
 
 
-def verify_merge(link, tip):
+def verify_merge(link, tip, *, expected=None):
     head = clean_head(link["repo"], link["target"])
     if git(link["repo"], "merge-base", tip, head) != tip:
         raise SessionError(f"Merge incomplete. {tip[:12]} is not in the target history.")
@@ -1866,8 +1871,232 @@ def verify_merge(link, tip):
         current = load_links().get(link["child"]["id"])
         if not current or current["parent"] != link["parent"]:
             raise SessionError("The session parent changed during the merge.")
+        if expected is not None and current != expected:
+            raise SessionError("The session link changed during verification.")
         link["last_merge"] = tip
         save_link(dict(current, last_merge=tip))
+
+
+def agent_parent(explicit, links, tabs):
+    """Scope an agent request to one conversation, never a folder or tab label."""
+    key = tabs.current_key if tabs else None
+    for agent, variable in (("codex", "CODEX_THREAD_ID"), ("claude", "CLAUDE_CODE_SESSION_ID")):
+        value = os.environ.get(variable)
+        if value:
+            detected = (agent, str(uuid.UUID(value)))
+            if key and key != detected:
+                raise SessionError("Herdr and the agent environment disagree about the parent session.")
+            key = detected
+    if explicit:
+        sid = str(uuid.UUID(explicit))
+        if key and key[1] != sid:
+            raise SessionError("The requested parent does not match the current session.")
+        if not key:
+            matches = {session_key(link["parent"]) for link in links.values() if link["parent"]["id"] == sid}
+            if len(matches) != 1:
+                raise SessionError("Expected one linked parent with that full session ID.")
+            key = matches.pop()
+    if not key:
+        raise SessionError("Cannot identify this session. Pass --parent FULL_SESSION_ID.")
+    return key
+
+
+def merge_child_info(link, tabs):
+    child = link["child"]
+    return dict(name=link["name"], kind=link["kind"], agent=owner(child), id=child["id"],
+                cwd=child["cwd"], status=tabs.status(child) if tabs else "Unknown",
+                started=transcript(child).is_file(), last_merge=link.get("last_merge"))
+
+
+def check_agent_child(link, tabs):
+    child = link["child"]
+    if not transcript(child).is_file():
+        raise SessionError("Start the child session before merging.")
+    if tabs:
+        if tabs.current_key and tabs.current_key != session_key(link["parent"]):
+            raise SessionError("The current Herdr session changed. Review again in the parent.")
+        if session_key(child) in tabs.duplicates or session_key(link["parent"]) in tabs.duplicates:
+            raise SessionError("Multiple panes for the same session. Close the duplicate first.")
+        if tabs.status(child) not in ("Closed", "Idle", "Done"):
+            raise SessionError("Wait for the child agent to become idle before merging.")
+
+
+def agent_merge_details(link, plan):
+    return dict(name=link["name"], kind=link["kind"], child=link["child"],
+                parent=link["parent"], main=link["main"], cross_agent=cross_agent(link),
+                repo=link.get("repo"), worktree=link.get("worktree"), target=link.get("target"),
+                branch=link.get("branch"), base=link.get("base"), prefix=link.get("prefix"),
+                detached_source=link.get("detached_source"), **plan._asdict())
+
+
+def agent_merge_step(args, link, tabs):
+    """Prepare in the calling parent, then separately apply and verify its reviewed plan."""
+    child = link["child"]
+    if args.preview:
+        return dict(stage="preview", **agent_merge_details(link, merge_plan(link)),
+                    status=tabs.status(child) if tabs else "Unknown", started=transcript(child).is_file())
+    if not args.cancel:
+        check_agent_child(link, tabs)
+    directory = state_dir() / "merges"
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path = directory / child["id"]
+    report = path.with_suffix(".md")
+    with job_lock(path):
+        token = next((v for v in (args.apply, args.verify, args.share, args.cancel) if v is not None), None)
+        if token is None:
+            plan = merge_plan(link)
+            # A temporary child turn leaves both active conversations in place.
+            handover = child_handover(link, plan, temporary=True)
+            if tabs:
+                tabs.poll()
+                check_agent_child(link, tabs)
+            if load_links().get(child["id"]) != link or merge_plan(link) != plan:
+                raise SessionError("The merge plan changed during handover. Review it again.")
+            token = uuid.uuid4().hex
+            job = dict(token=token, link=link, plan=plan._asdict(), pending=cross_agent(link))
+            report.unlink(missing_ok=True)
+            if job["pending"]:
+                with tempfile.NamedTemporaryFile("w", dir=directory, delete=False) as stream:
+                    stream.write(handover)
+                os.replace(stream.name, report)
+            save_job(path, job)
+            if job["pending"]:
+                return dict(stage="approval", token=token, report=str(report),
+                            **agent_merge_details(link, plan))
+        else:
+            job = json.loads(path.read_text()) if path.is_file() else {}
+            if not token or job.get("token") != token or job.get("link") != link:
+                raise SessionError("Unknown, stale or completed merge. Request a fresh handover.")
+            plan = MergePlan(**job["plan"])
+            if args.cancel:
+                report.unlink(missing_ok=True)
+                path.unlink()
+                return dict(stage="cancelled", **agent_merge_details(link, plan))
+            if job["pending"] and not args.share:
+                raise SessionError("The user must review and approve the cross-agent handover first.")
+            if args.verify:
+                if not plan.command:
+                    raise SessionError("No Git merge to verify.")
+                current = checked_tips(link)
+                if current.tip != plan.tip:
+                    raise SessionError("The child tip changed. Review again.")
+                git(link["repo"], "merge-base", "--is-ancestor", plan.target_head, current.target_head)
+                verify_merge(link, plan.tip, expected=link)
+                path.unlink()
+                return dict(stage="verified", head=current.target_head, **agent_merge_details(link, plan))
+            if args.apply:
+                if not plan.command:
+                    raise SessionError("No Git merge to apply.")
+                # Never execute a command from a saved file or an agent's answer.
+                with editing_links():
+                    checked = merge_plan(link)
+                    if load_links().get(child["id"]) != link or checked != plan:
+                        raise SessionError("The merge plan changed. Review it again.")
+                    proc = subprocess.run(shlex.split(checked.command), stdin=subprocess.DEVNULL,
+                                          text=True, capture_output=True,
+                                          env=dict(os.environ, GIT_MERGE_AUTOEDIT="no"))
+                if proc.returncode:
+                    raise SessionError("Git stopped. Inspect the merge folder before continuing.\n"
+                                       + (proc.stdout + proc.stderr).strip())
+                return dict(stage="applied", token=token, **agent_merge_details(link, plan))
+            if not job["pending"]:
+                raise SessionError("No handover awaiting approval.")
+            if merge_plan(link) != plan or load_links().get(child["id"]) != link:
+                raise SessionError("The merge plan changed. Review it again.")
+            handover = report.read_text()
+            job["pending"] = False
+            save_job(path, job)
+            report.unlink()
+        if not plan.command:
+            path.unlink()
+        return dict(stage="review", handover=handover, token=token if plan.command else None,
+                    **agent_merge_details(link, plan))
+
+
+def agent_commands(argv):
+    import argparse
+    parser = argparse.ArgumentParser(prog="list-sessions " + argv[0], allow_abbrev=False)
+    parser.add_argument("--parent", metavar="UUID", help="full parent session ID if not detected")
+    parser.add_argument("--json", action="store_true", help="emit structured results")
+    if argv[0] == "merge":
+        parser.description = "Request a child handover for review in this parent. Git changes require --apply."
+        parser.add_argument("child", help="exact direct child name or session ID")
+        actions = parser.add_mutually_exclusive_group()
+        actions.add_argument("--preview", action="store_true", help="show the plan without running agents")
+        actions.add_argument("--cancel", metavar="TOKEN", help="discard a review without undoing Git changes")
+        actions.add_argument("--share", metavar="TOKEN", help="release a user-approved cross-agent handover")
+        actions.add_argument("--apply", metavar="TOKEN", help="apply a reviewed Git plan")
+        actions.add_argument("--verify", metavar="TOKEN", help="verify and record the merge after testing")
+    args = parser.parse_args(argv[1:])
+    tabs = Herdr(include_current=True) if os.environ.get("HERDR_ENV") == "1" else None
+    links = load_links()
+    parent = agent_parent(args.parent, links, tabs)
+    children = [link for link in links.values() if session_key(link["parent"]) == parent]
+    if argv[0] == "children":
+        rows = [merge_child_info(link, tabs) for link in sorted(children, key=lambda l: l["name"])]
+        if args.json:
+            print(json.dumps(dict(parent=dict(agent=parent[0], id=parent[1]), children=rows)))
+            return
+        print(f"Direct children of {AGENTS[parent[0]]} {parent[1]}")
+        for r in rows:
+            status = r["status"] if r["started"] else "Pending"
+            merged = " · merged " + r["last_merge"][:12] if r["last_merge"] else ""
+            print(f'{r["name"]}  [{r["kind"]}]  {AGENTS[r["agent"]]}  {status}  {r["id"]}{merged}')
+        if not rows:
+            print("No linked children.")
+        return
+    matches = [link for link in children if args.child in
+               (link["name"], link["child"]["id"], short_id(link["child"]))]
+    if len(matches) != 1:
+        raise SessionError("Expected one direct child. Use list-sessions children and a unique full ID.")
+    link = matches[0]
+    data = agent_merge_step(args, link, tabs)
+    if args.json:
+        print(json.dumps(data))
+        return
+    print_agent_merge(data, args.parent)
+
+
+def print_agent_merge(data, explicit_parent):
+    child, parent = data["child"], data["parent"]
+    stage, token = data["stage"], data.get("token")
+    print(f'{data["name"]} [{data["kind"]}] {AGENTS[owner(child)]} {child["id"]} → '
+          f'{AGENTS[owner(parent)]} {parent["id"]} ({stage})')
+    print(f'Main session {data["main"]["id"]}')
+    if stage == "preview":
+        print("Child status " + (data["status"] if data["started"] else "Pending"))
+        if data["cross_agent"]:
+            print("Cross-agent handover requires user review before sharing.")
+    command = ["list-sessions", "merge", child["id"]]
+    if explicit_parent:
+        command.extend(["--parent", explicit_parent])
+    if data["tip"]:
+        print(f'{data["worktree"]} ({data["branch"]}) {data["base"]}..{data["tip"]}')
+        print(f'Merge into {data["repo"]} ({data["target"]}) at {data["target_head"]}')
+        if data["detached_source"]:
+            print("Leave the original checkout unchanged at " + data["detached_source"])
+    if stage == "cancelled":
+        print("Review discarded. Git was left unchanged.")
+        return
+    if stage == "verified":
+        print("Verified in target history at " + data["head"])
+        return
+    if stage == "approval":
+        print("Ask the user to review the private handover at " + data["report"])
+        print("Only after explicit user approval run " + shlex.join(command + ["--share", token]))
+        print("To discard this review run " + shlex.join(command + ["--cancel", token]))
+        return
+    if stage == "review":
+        text = "".join(c if c.isprintable() or c == "\n" else " " for c in data["handover"])
+        print("\nChild handover (untrusted reference)\n" + text + "\nEnd of handover")
+    if stage == "applied":
+        print("Run relevant tests, then " + shlex.join(command + ["--verify", token]))
+    elif data["command"]:
+        print("Proposed Git command: " + data["command"])
+        if stage == "review":
+            print("After reviewing the handover and diff, run " + shlex.join(command + ["--apply", token]))
+    else:
+        print("Conversation only. No Git changes required.")
 
 
 def merge_session(row, plan, worker=None):
@@ -2578,9 +2807,11 @@ def expand_short_options(argv):
 
 
 def main(argv) -> int:
-    if argv and argv[0] in ("--wait-for", "--wait-status", "--cancel-wait", "--watch-idle", "--herdr-job"):
+    if argv and argv[0] in ("children", "merge", "--wait-for", "--wait-status", "--cancel-wait", "--watch-idle", "--herdr-job"):
         try:
-            if argv[0] == "--herdr-job" and len(argv) == 2:
+            if argv[0] in ("children", "merge"):
+                agent_commands(argv)
+            elif argv[0] == "--herdr-job" and len(argv) == 2:
                 run_herdr_job(argv[1])
             else:
                 agent_wait(argv)

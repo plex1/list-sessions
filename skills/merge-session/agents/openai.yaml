@@ -1,0 +1,4 @@
+interface:
+  display_name: "Merge a child session"
+  short_description: "Review and merge a linked session into this parent"
+  default_prompt: "Use $merge-session to review and merge a named child session into this conversation."

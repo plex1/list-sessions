@@ -5,6 +5,8 @@ picker. Press `t` to see how your sessions relate and `a` to switch agents.
 Use `n` to start an **independent** conversation in the same directory.
 See [Development workflows](#development-workflows)
 for a mixed-agent example and other ways to organize your work.
+You can also [ask the parent agent to merge a child](#ask-the-parent-agent-to-merge-a-child)
+without opening the picker.
 
 The [Android companion](android/README.md) connects over SSH, including
 through Tailscale. Browse the same session tree, switch between live Herdr
@@ -454,6 +456,60 @@ The helper creates `sessions/<name>` in the selected worktree.
 Subtrees use `git subtree split --rejoin`, which
 can add a history-only commit to the parent branch. The picker checks the
 resulting branch, file tree and ancestry before opening the new session.
+
+#### Ask the parent agent to merge a child
+
+From the repository root, install the [merge-session skill](skills/merge-session/SKILL.md)
+once for the agents you use.
+
+```bash
+mkdir -p ~/.claude/skills ~/.codex/skills
+ln -s "$PWD/skills/merge-session" ~/.claude/skills/
+ln -s "$PWD/skills/merge-session" ~/.codex/skills/
+```
+
+Start or resume the **receiving parent** after installation. Try asking it
+“Which sessions are my children?” or “Preview the opwidth session merge.
+Show me which checkout it would change.” For a full merge, try the following.
+
+> Merge the opwidth session into yourself. Review its handover and diff,
+> make any necessary adaptations, run the relevant tests and summarize
+> the result here.
+
+Use `/merge-session` in Claude or `$merge-session` in Codex to select
+the skill explicitly. The current agent handles the review itself. It
+doesn't have to go idle or open a second copy of its own conversation.
+If `opwidth` is under `flowy`, ask `flowy` to merge it first. Then ask
+main to merge `flowy`.
+
+The agent uses these commands. You can also run them directly.
+
+| Command | Effect |
+| --- | --- |
+| `list-sessions children` | List immediate children, session IDs, status and previously verified merges. |
+| `list-sessions merge opwidth --preview` | Inspect the current merge plan without starting a handover or changing Git. |
+| `list-sessions merge opwidth` | Request a temporary child handover for the current parent to review. Git stays unchanged. |
+| `list-sessions merge opwidth --apply TOKEN` | Recheck both clean checkouts and apply the reviewed Git merge or subtree merge. |
+| `list-sessions merge opwidth --verify TOKEN` | After testing, verify both original commits are in the clean target history and update the tree. Press `r` in an open picker. |
+| `list-sessions merge opwidth --cancel TOKEN` | Discard the review and any pending handover. This leaves Git as it is. |
+
+Replace `TOKEN` with the review token from the handover. Use the same token
+to verify after resolving conflicts and completing the merge commit. A new
+handover supersedes the previous review for that child. If the source or
+target moves before application, review again. For independent conversations,
+forks and commits already integrated, the parent summarizes the handover and
+skips the Git steps.
+
+For a Claude ↔ Codex merge, the tool first returns a private Markdown path.
+Review that file yourself before telling the parent it may share the
+handover. The parent then uses `list-sessions merge opwidth --share TOKEN`.
+The report is removed on sharing, cancellation or replacement.
+
+All commands support `--json`. The CLI identifies the caller through Herdr
+or a session ID supplied by the agent environment. If neither identifies
+the caller, add `--parent FULL_SESSION_ID` to each command. A known parent
+cannot be overridden. Outside Herdr, status is unknown, so check that the
+child has finished. Use the full child ID if two names match.
 
 #### What happens when you press `m`
 
