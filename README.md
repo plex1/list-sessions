@@ -52,6 +52,8 @@ list-sessions -r | --recap   # add a recap line: active span, idle time, last pr
 list-sessions -i | --interactive   # browse, fork, branch, split subtrees and merge
 list-sessions -ai            # browse all projects interactively (-a -i)
 list-sessions -i --no-herdr  # use the original same-terminal workflow inside Herdr
+list-sessions track .         # install a local post-commit hook for this repository
+list-sessions commits NAME    # inspect commits for a linked session
 list-sessions --wait-for parent  # wake this Herdr agent when the parent is idle
 list-sessions --wait-status      # inspect this session's current or last wait
 list-sessions --cancel-wait      # cancel its pending wait
@@ -252,6 +254,54 @@ Press `d` in the tree to see which sessions share files. For example,
    └──● [Claude] architecture-review [fork]
          📁 …/rtlscout.spire-hdl.sessions/to-mlir
 ```
+
+### Track commits in shared checkouts
+
+An independent session or fork can commit directly on its parent's branch.
+To see which session created a commit, enable tracking once in each Git
+repository. Linked worktrees share a hook. A submodule and its enclosing
+repository each need their own.
+
+```bash
+list-sessions track .
+list-sessions track deps/library
+```
+
+Start or resume agents through the picker so their commands inherit the
+session ID. The hook also recognizes a native `CODEX_THREAD_ID` or
+`CLAUDE_CODE_SESSION_ID`. Commits without a recognized session ID are
+ignored. Set `LIST_SESSIONS_TRACK=0` to skip recording for a command.
+The hook records the commit hash, repository, branch and session identity
+locally under `$CLAUDE_CONFIG_DIR/list-sessions/commits` (normally
+`~/.claude/list-sessions/commits`). If a sandbox blocks that write, the
+hook tries `list-sessions/commits` inside Git's common metadata directory.
+It leaves tracked files and commit messages alone.
+
+The installer only creates a missing default `post-commit` hook. If you
+maintain your own hooks, keep them and invoke `list-sessions --record-commit`
+from your existing post-commit handler. The generated hook refers to the
+installed script by absolute path. If you move the script, update the hook.
+
+Press `r` in the picker. **✓ committed** shows tracked or manually confirmed
+commits still present in their respective checkouts. **≈ committed** means
+at least one attribution is inferred. Select the session for per-commit
+details. Worktree branches retain their merge badges. A direct commit never
+marks a conversation as merged.
+
+For older sessions, the picker looks for explicit assistant commit reports
+in local transcripts and checks hashes and commit times against the launch
+repository and its superproject. It accepts reports made within 15 minutes
+of the commit. This can miss commits and cannot establish authorship by
+itself. Inspect a linked session by name or ID before confirming a match.
+
+```bash
+list-sessions commits example
+list-sessions commits example --json
+list-sessions commits example --confirm abc1234
+```
+
+Confirmation stores a local attribution for that commit. It never performs
+a merge. Uncommitted edits still belong to the checkout as a whole.
 
 ### Read the preview before branching or merging
 

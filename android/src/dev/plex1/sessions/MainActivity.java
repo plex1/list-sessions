@@ -457,9 +457,12 @@ public class MainActivity extends Ui {
             String hash=integration==null?r.optString("merged"):integration.optString("commit");
             boolean included=mergeState.equals("merged")||mergeState.equals("original");
             boolean newer=mergeState.equals("new"),dirty=r.optBoolean("dirty");
+            int committed=r.optInt("committed"),inferred=r.optInt("inferred");
+            boolean direct=committed>0 && integration==null;
             int yellow=0xffffd66b;
             String badgeText=included?(mergeState.equals("original")?"✓ IN "+target:"✓ MERGED"):
                 newer?"+ NEW COMMITS":hash.isEmpty()?"":"LAST MERGED";
+            if(direct)badgeText=(inferred>0?"≈ COMMITTED":"✓ COMMITTED")+" ("+committed+")";
             if(!(name+" "+id+" "+kind+" "+cwd+" "+badgeText+" "+target+" "+hash+(dirty?" dirty":""))
                     .toLowerCase(Locale.ROOT).contains(filter))continue;
             count++;
@@ -467,18 +470,20 @@ public class MainActivity extends Ui {
             LinearLayout item=box(false);item.setPadding(dp(12+depth*13),dp(13),dp(10),dp(13));
             if(kind.equals("main"))item.setBackground(bg(CARD,12,0));
             if(dirty||newer)item.setBackground(bg(0xff2c2516,12,0xff5d4c22));
-            else if(included)item.setBackground(bg(0xff102924,12,0xff255247));
+            else if(direct && inferred>0)item.setBackground(bg(0xff13263d,12,0xff294566));
+            else if(included || direct)item.setBackground(bg(0xff102924,12,0xff255247));
             LinearLayout first=box(true);
-            TextView t=label((depth>0?"↳  ":"")+name,16,dirty||newer?yellow:included?GREEN:TEXT,true);
+            int ink=direct && inferred>0?BLUE:included||direct?GREEN:TEXT;
+            TextView t=label((depth>0?"↳  ":"")+name,16,dirty||newer?yellow:ink,true);
             t.setMaxLines(2);t.setEllipsize(android.text.TextUtils.TruncateAt.END);first.addView(t,flex());
             String st=r.optString("status").toLowerCase(Locale.ROOT);
             TextView live=label("● "+st,12,tint(st),true);
             sessionBadges.put(id,live);gap(first,5);first.addView(live);
             item.addView(first);gap(item,6);
             if(!badgeText.isEmpty()){
-                int color=included?GREEN:newer?yellow:DIM;
+                int color=direct?ink:included?GREEN:newer?yellow:DIM;
                 String shortHash=hash.substring(0,Math.min(hash.length(),8));
-                gitBadge(item,badgeText+(newer?"":"  ·  "+shortHash),color);
+                gitBadge(item,badgeText+(newer||direct?"":"  ·  "+shortHash),color);
             }
             if(dirty)gitBadge(item,"! DIRTY",yellow);
             String meta=r.optString("agent")+"  ·  "+kind+"  ·  "+r.optString("short");

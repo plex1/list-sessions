@@ -282,11 +282,13 @@ class Bridge:
             result = []
             for r in rows:
                 link = r.get("link", {})
+                commits = [c for c in r.get("commits", []) if c["included"]]
                 result.append(dict(id=r["id"], agent=s.owner(r), name=link.get("name") or r["title"][:140],
                     kind=link.get("kind") or ("main" if r.get("main") else "session"),
                     depth=r["depth"], connector=r["connector"], cwd=r.get("cwd") or "",
                     status=tabs.status(r), merged=link.get("last_merge", "")[:8],
                     integration=r.get("integration"), dirty=r.get("dirty"),
+                    committed=len(commits), inferred=sum(c["source"] == "inferred" for c in commits),
                     pending=bool(r.get("pending")), short=s.short_id(r)))
             return dict(rows=result)
         row = self.rows.get(required(req, "id"))

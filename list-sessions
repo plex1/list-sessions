@@ -15,6 +15,9 @@ Usage:
     list-sessions -ai            # browse all projects interactively (-a -i)
     list-sessions -i --no-herdr  # open the agent in this terminal and exit as usual
     list-sessions children [--json]  # direct children of the calling agent
+    list-sessions track [REPO]       # enable the local Git post-commit hook
+    list-sessions commits NAME       # check tracked and inferred session commits
+    list-sessions commits NAME --confirm HASH  # confirm one inferred attribution
     list-sessions merge NAME --preview  # inspect the local plan
     list-sessions merge NAME          # request a handover, then review in this parent
     list-sessions merge NAME --apply TOKEN   # apply the reviewed plan
@@ -54,6 +57,7 @@ Combine with --all to browse every project at once.
 
 The recap uses timestamps and your last prompt. Browsing runs no agents.
 """
+import errno
 import json
 import os
 import re
@@ -113,11 +117,37 @@ def message_text(entry):
     return ""
 
 
+REPORT_ID = r"([0-9a-f]{7,40}|[0-9a-f]{64})(?![\w-])"
+COMMIT_LINE = re.compile(
+    r"^(?:(?:I|We|I've|We've|I’ve|We’ve) |.{1,60} (?:is|are) )?"
+    r"(?:committed|created (?:a )?commit|commit:)(?: [^.\n]{1,70}? as| as)?[ :–—-]+" + REPORT_ID, re.I)
+COMMIT_BULLET = re.compile(r"^[-+•] (?:[\w./-]+[: ]+){0,3}" + REPORT_ID)
+
+
+def commit_reports(text, stamp):
+    """Only accept explicit reports. A review may mention several unrelated hashes."""
+    if not isinstance(stamp, str) or "commit" not in text.lower():
+        return []
+    found = []
+    listing = False
+    for raw in text.splitlines():
+        line = raw.strip().replace("`", "").replace("*", "")
+        if not line:
+            continue
+        match = COMMIT_LINE.match(line) or (listing and COMMIT_BULLET.match(line))
+        if match:
+            found.append((match[1].lower(), stamp))
+        else:
+            listing = bool(re.fullmatch(r"Committed(?: [\w -]{1,65})?[.:]", line, re.I))
+    return found
+
+
 def parse(jsonl: Path, keep_prompts: int = 0):
     first_ts = last_ts = title = summary = ai_title = last_user = None
     cwds = []
     prompts = deque(maxlen=keep_prompts) if keep_prompts else None
     dialogue = deque(maxlen=keep_prompts)
+    reports = deque(maxlen=64)
     n = 0
     try:
         with jsonl.open("rb") as fh:
@@ -156,6 +186,8 @@ def parse(jsonl: Path, keep_prompts: int = 0):
                     reply = message_text(o).strip()
                     if reply:
                         dialogue.append(("assistant", reply[-1500:]))
+                        if o.get("sessionId", jsonl.stem) == jsonl.stem and not o.get("isSidechain"):
+                            reports.extend(commit_reports(reply, ts))
                 if o.get("type") == "user":
                     t = " ".join(message_text(o).split())
                     low = t.lower()
@@ -186,6 +218,7 @@ def parse(jsonl: Path, keep_prompts: int = 0):
         "prompts": list(prompts) if prompts is not None else [],
         "cwds": cwds,
         "dialogue": list(dialogue),
+        "reports": list(reports),
     }
 
 
@@ -256,7 +289,7 @@ def parse_codex(sid, cwd, path, title, keep_prompts):
     # Some versions log both response_item and event_msg for the same turn.
     streams = {}
     for kind in ("response_item", "event_msg"):
-        streams[kind] = dict(first=None, last=None, prompts=deque(maxlen=keep_prompts),
+        streams[kind] = dict(first=None, last=None, prompts=deque(maxlen=keep_prompts), reports=deque(maxlen=64),
                              dialogue=deque(maxlen=keep_prompts))
     try:
         with path.open("rb") as stream:
@@ -301,6 +334,9 @@ def parse_codex(sid, cwd, path, title, keep_prompts):
                     continue
                 if role not in ("user", "assistant") or not isinstance(text, str):
                     continue
+                if (keep_prompts and role == "assistant" and isinstance(stamp, str)
+                        and first and stamp >= first):
+                    streams[kind]["reports"].extend(commit_reports(text, stamp))
                 text = " ".join(text.split())
                 if not text or text.startswith(("<environment_context>", "<permissions instructions>",
                                                 "# AGENTS.md instructions", "<turn_aborted>")):
@@ -316,7 +352,7 @@ def parse_codex(sid, cwd, path, title, keep_prompts):
     data = streams["response_item"] if streams["response_item"]["first"] else streams["event_msg"]
     return dict(agent="codex", id=sid, cwd=cwd, cwds=cwds, first=first, last=last, n=count,
                 title=title or (data["first"] or "(no text)")[:80], last_prompt=data["last"],
-                prompts=list(data["prompts"]), dialogue=list(data["dialogue"]))
+                prompts=list(data["prompts"]), dialogue=list(data["dialogue"]), reports=list(data["reports"]))
 
 
 def _parse_ts(ts):
@@ -593,6 +629,7 @@ def interactive_rows(projects, show_all=False, *, local_dir=None, repo=None, cod
         if not row.get("link") or session_key(row["link"]["parent"]) not in rows:
             visit(row, 0)
     mark_dirty(result)
+    mark_commits(result)
     return result
 
 
@@ -709,6 +746,10 @@ def git_badges(row, width=80):
         label = integration_badge(info, width - (8 if dirty else 0))
         color = {"merged": "green", "original": "green", "new": "yellow"}.get(info["state"])
         badges.append((label, color))
+    elif not info:
+        label = commit_badge(row, width - (8 if dirty else 0))
+        if label:
+            badges.append((label, "green" if label.startswith("✓") else "inferred"))
     if dirty:
         badges.append(("!" if badges and width < 45 else "! dirty", "yellow"))
     return badges
@@ -1052,8 +1093,246 @@ def setup_script(link):
     return lines + [shlex.join(args) for args in setup_commands(link)]
 
 
+def agent_environment(agent, sid=None):
+    """Do not pass a parent agent's identity to its child or a temporary turn."""
+    env = dict(os.environ, CLAUDE_CONFIG_DIR=str(ROOT.parent), CODEX_HOME=str(CODEX_HOME),
+               GIT_MERGE_AUTOEDIT="no")
+    for name in ("CODEX_THREAD_ID", "CODEX_SESSION_ID", "CLAUDE_CODE_SESSION_ID",
+                 "LIST_SESSIONS_ID", "LIST_SESSIONS_AGENT"):
+        env.pop(name, None)
+    if sid:
+        env.update(LIST_SESSIONS_AGENT=agent, LIST_SESSIONS_ID=sid)
+    return env
+
+
+def install_tracking(repo):
+    """Only create a missing default hook. Never edit a custom or shared hooks directory."""
+    common = (Path(repo) / git(repo, "rev-parse", "--git-common-dir")).resolve()
+    hooks = common / "hooks"
+    path = hooks / "post-commit"
+    actual = (Path(repo) / git(repo, "rev-parse", "--git-path", "hooks/post-commit")).resolve()
+    if actual != path or hooks.is_symlink():
+        raise SessionError("Custom hooks path. Keep it and call list-sessions --record-commit from post-commit.")
+    command = shlex.join([sys.executable, str(Path(__file__).resolve()), "--record-commit"])
+    script = ('#!/bin/sh\n# list-sessions post-commit v1\n'
+              'if [ -n "$LIST_SESSIONS_ID$CODEX_THREAD_ID$CLAUDE_CODE_SESSION_ID" ]; then\n'
+              '  ' + command + ' || echo "list-sessions: commit tracking unavailable" >&2\n'
+              'fi\nexit 0\n')
+    hooks.mkdir(exist_ok=True)
+    with tempfile.NamedTemporaryFile("w", dir=hooks, delete=False) as stream:
+        stream.write(script)
+        tmp = Path(stream.name)
+    try:
+        tmp.chmod(0o700)
+        try:
+            os.link(tmp, path)
+        except FileExistsError:
+            if not path.is_file() or path.is_symlink() or path.read_bytes() != script.encode():
+                raise SessionError(f"Kept existing {path}. Add list-sessions --record-commit to it to enable tracking.")
+            if not os.access(path, os.X_OK):
+                raise SessionError(f"Existing hook is disabled: {path}")
+    finally:
+        tmp.unlink(missing_ok=True)
+    print(f"Tracking enabled at {path}")
+
+
+def commit_folder(base, ref):
+    agent = owner(ref)
+    if agent not in AGENTS:
+        raise SessionError("Unknown agent.")
+    return base / "commits" / agent / str(uuid.UUID(ref["id"]))
+
+
+def local_commit_store(repo):
+    return (Path(repo) / git(repo, "rev-parse", "--git-common-dir")).resolve() / "list-sessions"
+
+
+def save_commit_record(ref, record):
+    def write(base):
+        folder = commit_folder(base, ref)
+        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        save_job(folder / (record["commit"] + ".json"), record)
+
+    try:
+        write(state_dir())
+    except OSError as exc:
+        if not isinstance(exc, PermissionError) and exc.errno != errno.EROFS:
+            raise
+        # Sandboxed agents may have Git write access but no access to the home directory.
+        write(local_commit_store(record["repo"]))
+
+
+def record_commit():
+    if os.environ.get("LIST_SESSIONS_TRACK") == "0":
+        return
+    native = [(agent, os.environ[key]) for agent, key in
+              (("codex", "CODEX_THREAD_ID"), ("claude", "CLAUDE_CODE_SESSION_ID")) if os.environ.get(key)]
+    if len(native) > 1:
+        raise SessionError("Ambiguous commit identity.")
+    # A native ID follows in-app /resume switches and newly created forks.
+    agent, sid = native[0] if native else (os.environ.get("LIST_SESSIONS_AGENT"), os.environ.get("LIST_SESSIONS_ID"))
+    if not sid or agent not in AGENTS:
+        return
+    repo = git(".", "rev-parse", "--show-toplevel")
+    oid = git(repo, "rev-parse", "--verify", "HEAD")
+    branch = git(repo, "branch", "--show-current")
+    save_commit_record(dict(agent=agent, id=sid), dict(repo=repo, commit=oid, branch=branch, source="hook"))
+
+
+def commit_roots(cwd):
+    """Also consider a submodule's superproject, which can have its own related commit."""
+    roots = []
+    try:
+        path = Path(cwd)
+        if not any((p / ".git/HEAD").is_file() or (p / ".git").is_file() for p in (path, *path.parents)):
+            return []
+        root = git(cwd, "rev-parse", "--show-toplevel")
+        while root and root not in roots:
+            roots.append(root)
+            root = git(root, "rev-parse", "--show-superproject-working-tree")
+    except (SessionError, OSError, ValueError):
+        pass
+    return roots
+
+
+@lru_cache(maxsize=2048)
+def reported_commit(repo, short, stamp):
+    # An agent mentioning a historical hash is not sufficient evidence of authorship.
+    try:
+        dt = _parse_ts(stamp)
+        if not dt or dt.tzinfo is None:
+            return None
+        oid, when = git(repo, "show", "-s", "--format=%H %ct", "--no-patch", short, "--").split()
+        if oid.startswith(short) and -5 <= dt.timestamp() - int(when) <= 900:
+            return oid
+    except (SessionError, OSError, ValueError, OverflowError):
+        pass
+    return None
+
+
+def mark_commits(rows):
+    """Recheck reachability on refresh. A session attribution never implies a Git merge."""
+    roots, stores, heads = {}, {}, {}
+    for row in rows:
+        if row.get("pending") or not row.get("cwd"):
+            continue
+        try:
+            folder = commit_folder(state_dir(), row)
+        except (ValueError, SessionError, TypeError, AttributeError):
+            continue
+        reports = row.get("reports", [])
+        cwd = row["cwd"]
+        if cwd not in roots:
+            roots[cwd] = commit_roots(cwd)
+        repos = roots[cwd]
+        folders = [folder]
+        for repo in repos:
+            if repo not in stores:
+                try:
+                    stores[repo] = local_commit_store(repo)
+                except (SessionError, OSError):
+                    stores[repo] = None
+            if stores[repo]:
+                folders.append(commit_folder(stores[repo], row))
+        records = {}
+        for directory in folders:
+            for path in directory.glob("*.json"):
+                try:
+                    entry = json.loads(path.read_text())
+                    if (entry["source"] not in ("hook", "confirmed") or not Path(entry["repo"]).is_absolute()
+                            or not isinstance(entry["branch"], str) or entry["commit"] != path.stem
+                            or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", path.stem)):
+                        continue
+                    records.setdefault(path.stem, entry)
+                except (OSError, ValueError, KeyError, TypeError):
+                    continue
+        for short, stamp in reports:
+            matches = [(repo, oid) for repo in repos if (oid := reported_commit(repo, short, stamp))]
+            if len(matches) == 1:
+                repo, oid = matches[0]
+                records.setdefault(oid, dict(repo=repo, commit=oid, source="inferred", branch=""))
+        for entry in records.values():
+            repo = entry["repo"]
+            entry["included"] = False
+            try:
+                if repo not in heads:
+                    root, head, branch = git(repo, "rev-parse", "--show-toplevel", "HEAD", "--abbrev-ref", "HEAD").splitlines()
+                    if Path(root).resolve() != Path(repo).resolve():
+                        continue
+                    heads[repo] = (branch, head)
+                branch, head = heads[repo]
+                entry["checkout"] = branch
+                entry["included"] = contains_commit(repo, entry["commit"], head)
+            except (OSError, SessionError, ValueError):
+                pass
+        row["commits"] = list(records.values())
+
+
+def commit_badge(row, width=80):
+    included = [c for c in row.get("commits", []) if c["included"]]
+    if not included or row.get("integration"):
+        return ""
+    marker = "≈" if any(c["source"] == "inferred" for c in included) else "✓"
+    if width < 43:
+        return f"{marker} {len(included)}"
+    if len(included) == 1 and width >= 70:
+        return f'{marker} committed {included[0]["commit"][:8]}'
+    return f"{marker} committed ({len(included)})"
+
+
+def commit_command(argv):
+    import argparse
+    parser = argparse.ArgumentParser(prog="list-sessions commits", allow_abbrev=False)
+    parser.add_argument("session", help="linked name or session ID")
+    parser.add_argument("--confirm", metavar="HASH", help="confirm one inferred attribution")
+    parser.add_argument("--json", action="store_true")
+    args = parser.parse_args(argv)
+    links = load_links()
+    matches = {}
+    for link in links.values():
+        for key in ("child", "parent", "main"):
+            ref = link[key]
+            if args.session in (ref["id"], short_id(ref)) or (key == "child" and args.session == link["name"]):
+                matches[session_key(ref)] = ref
+    if len(matches) != 1:
+        raise SessionError("Expected one linked session. Use a unique full ID.")
+    ref = next(iter(matches.values()))
+    row = dict(ref)
+    load_commit_reports(row)
+    mark_commits([row])
+    records = row.get("commits", [])
+    if args.confirm:
+        found = [c for c in records if c["commit"].startswith(args.confirm) and c["source"] == "inferred"]
+        if len(args.confirm) < 7 or len(found) != 1:
+            raise SessionError("Choose a unique inferred commit with at least seven hex digits.")
+        entry = found[0]
+        entry["source"] = "confirmed"
+        save_commit_record(row, {key: entry[key] for key in ("repo", "branch", "commit", "source")})
+    if args.json:
+        print(json.dumps(records))
+        return
+    if not records:
+        print("No tracked or inferred commits.")
+    for entry in records:
+        where = "in " + entry["checkout"] if entry["included"] else "outside current checkout or unavailable"
+        print(f'{entry["commit"]}  {entry["source"]}  {entry["repo"]}  {where}')
+
+
+def load_commit_reports(row):
+    path = transcript(dict(row, project=encode(row["cwd"])))
+    entry = (row["id"], row["cwd"], path, None) if owner(row) == "codex" else None
+    data = read_meta(path, 12, entry)
+    row["reports"] = data["reports"] if data else []
+
+
 def claude(cwd, *args, batch=False, capture=False, prompt=None):
-    env = dict(os.environ, CLAUDE_CONFIG_DIR=str(ROOT.parent), GIT_MERGE_AUTOEDIT="no")
+    sid = None
+    if not batch:
+        if "--session-id" in args:
+            sid = args[args.index("--session-id") + 1]
+        elif "--resume" in args and "--fork-session" not in args:
+            sid = args[args.index("--resume") + 1]
+    env = agent_environment("claude", sid)
     proc = subprocess.run(["claude", *args], cwd=cwd, env=env,
                           stdout=subprocess.PIPE if capture else None,
                           input=prompt.encode() if prompt is not None else None,
@@ -1071,7 +1350,7 @@ def codex_turn(cwd, prompt, *, fork=None, temporary=False):
     if fork:
         cmd += ["fork", fork]
     proc = subprocess.run(cmd + ["-"], cwd=cwd, input=prompt.encode(), stdout=subprocess.PIPE,
-                          env=dict(os.environ, CODEX_HOME=str(CODEX_HOME)))
+                          env=agent_environment("codex"))
     if proc.returncode:
         raise SessionError(f"Codex exited with status {proc.returncode}.")
     sid, answer, complete = None, None, False
@@ -1124,8 +1403,8 @@ def open_agent(ref, prompt=None, directories=(), *, fresh=False, fork=False):
             cmd.extend(["--add-dir", directory])
         if prompt:
             cmd.extend(["--", prompt])
-        proc = subprocess.run(cmd, cwd=cwd, env=dict(os.environ, CODEX_HOME=str(CODEX_HOME),
-                                                     GIT_MERGE_AUTOEDIT="no"))
+        sid = None if fresh or fork else ref["id"]
+        proc = subprocess.run(cmd, cwd=cwd, env=agent_environment("codex", sid))
         if proc.returncode:
             raise SessionError(f"Codex exited with status {proc.returncode}.")
 
@@ -2150,6 +2429,12 @@ def agent_commands(argv):
     children = [link for link in links.values() if session_key(link["parent"]) == parent]
     if argv[0] == "children":
         rows = [merge_child_info(link, tabs) for link in sorted(children, key=lambda l: l["name"])]
+        for row in rows:
+            if row["started"]:
+                load_commit_reports(row)
+        mark_commits(rows)
+        for row in rows:
+            row.pop("reports", None)
         mark_dirty(rows)
         if args.json:
             print(json.dumps(dict(parent=dict(agent=parent[0], id=parent[1]), children=rows)))
@@ -2160,7 +2445,7 @@ def agent_commands(argv):
             labels = []
             for label, color in git_badges(r):
                 if color and sys.stdout.isatty() and "NO_COLOR" not in os.environ:
-                    code = 42 if color == "green" else 43
+                    code = {"green": 42, "yellow": 43, "inferred": 46}[color]
                     label = f"\033[30;{code}m {label} \033[0m"
                 labels.append(label)
             badge = " ".join(labels)
@@ -2561,6 +2846,10 @@ def preview_fields(row):
     fields.append(("Git branch" if branch else "Git state", state))
     if row.get("dirty"):
         fields.append(("Working tree", "Dirty · uncommitted changes"))
+    for entry in row.get("commits", []):
+        where = entry["checkout"] if entry["included"] else "outside HEAD or unavailable"
+        label = {"hook": "Committed", "confirmed": "Confirmed", "inferred": "Inferred"}[entry["source"]]
+        fields.append((label, f'{entry["commit"][:10]} · {Path(entry["repo"]).name} · {where}'))
     if link:
         parent = link["parent"]
         main = link["main"]
@@ -2813,7 +3102,8 @@ def run_interactive(local_rows, load_ancestors=None, *, tabs=None, reload_rows=N
                     x = 1 + text_width(row[:row.rindex(combined)])
                     for label, color in badges:
                         if color:
-                            stdscr.addstr(y, x, label, warning_attr if color == "yellow" else merged_attr)
+                            ink = {"yellow": warning_attr, "green": merged_attr, "inferred": bar_attr}[color]
+                            stdscr.addstr(y, x, label, ink)
                         x += text_width(label) + 1
                 if stride == 2:
                     children = idx + 1 < len(metas) and metas[idx + 1]["depth"] > item["depth"]
@@ -2972,9 +3262,18 @@ def expand_short_options(argv):
 
 
 def main(argv) -> int:
-    if argv and argv[0] in ("children", "merge", "--wait-for", "--wait-status", "--cancel-wait", "--watch-idle", "--herdr-job"):
+    if argv and argv[0] in ("track", "commits", "--record-commit", "children", "merge", "--wait-for",
+                            "--wait-status", "--cancel-wait", "--watch-idle", "--herdr-job"):
         try:
-            if argv[0] in ("children", "merge"):
+            if argv == ["--record-commit"]:
+                record_commit()
+            elif argv[0] == "track":
+                if len(argv) > 2:
+                    raise SessionError("Use list-sessions track [REPO].")
+                install_tracking(Path(argv[1] if len(argv) == 2 else ".").resolve())
+            elif argv[0] == "commits":
+                commit_command(argv[1:])
+            elif argv[0] in ("children", "merge"):
                 agent_commands(argv)
             elif argv[0] == "--herdr-job" and len(argv) == 2:
                 run_herdr_job(argv[1])

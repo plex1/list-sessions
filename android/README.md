@@ -114,6 +114,11 @@ interactive multi-factor prompts.
   Search by name, ID, directory or badge text. **Folder**
   limits results to a project and can include parent sessions that visited
   that checkout. **Refresh** reloads the tree after a workflow.
+- **✓ COMMITTED** shows direct commits attributed to the session.
+  **≈ COMMITTED** means some attributions come from transcript reports.
+  Tap the session to see the hashes and checkouts. Enable [commit
+  tracking](../README.md#track-commits-in-shared-checkouts) on the computer.
+  Update the app and reconnect to see these badges on the phone.
 - Select a session and choose **Open session** to return to its running pane
   or resume it. **New child session** lets you choose a branch, subtree,
   fork or independent session, then Claude or Codex. Complete the normal
