@@ -82,12 +82,22 @@ on a network or use Funnel for it.
    ssh-keygen -lf /etc/ssh/ssh_host_rsa_key.pub
    ```
 
-The app remembers the address, pinned host key, selected workspace and
-folder. It does not save passwords. A changed host key stops the connection.
+After installing 0.1.5, connect once with **Password** blank to enable
+automatic reconnect with your device key. When you reopen the app or the
+SSH connection drops, Sessions tries to reconnect to the pinned host.
+Choose **Host → Disconnect** to stay disconnected until you connect manually.
+Password logins still require the password each time a new connection opens.
+The app does not save passwords. A changed host key stops the connection.
 Verify the change independently before using **Forget saved host key**.
 Remove the device's public key from the server to revoke access if your phone
 is lost. The app doesn't support jump hosts, browser-based SSH login or
 interactive multi-factor prompts.
+
+Sessions remembers the last workspace, Tabs or Sessions list, search,
+folder filters, open pane and reading mode for the SSH address. It restores
+the scroll position where possible. If the pane closed or its occupant
+changed, choose a pane from Tabs. Reconnecting never resends input or
+launches an agent. Check the pane before repeating an interrupted action.
 
 ## Use your workspace
 
@@ -130,7 +140,10 @@ interactive multi-factor prompts.
 
 - **Chat** opens by default when Herdr identifies a Claude or Codex session
   and its saved conversation is available. Prompts and replies wrap to the
-  phone width. Swipe code blocks sideways or tap **Copy**. This view shows
+  phone width. Markdown tables have aligned columns and wrapped cells.
+  Swipe wide tables and code blocks sideways or tap **Copy** for the
+  original text. Very large tables fall back to plain text to limit
+  memory use. This view shows
   up to 40 recent messages and leaves out tool calls and terminal controls.
 - **Live** shows the current screen, including tool progress, prompts and
   the key bar. It keeps the desktop columns and colors. Swipe sideways for
@@ -144,8 +157,7 @@ interactive multi-factor prompts.
 Install the update over your existing app to keep its SSH key. Reconnect
 after updating the computer's `list-sessions-mobile` helper. Older helpers
 provide plain terminal output only. The app polls while open, so Chat can
-lag behind Live while the agent writes its transcript. If a connection
-drops, reconnect and check the pane before repeating input.
+lag behind Live while the agent writes its transcript.
 
 ## Build from source
 
@@ -159,3 +171,6 @@ Keep `android/out/local.p12` and `android/out/local.pass` private and backed
 up for future updates. Share only the APK. You can supply a signing keystore
 with `SESSIONS_KEYSTORE` and `SESSIONS_STOREPASS`. Run `python3 -m unittest`
 from the repository root for the CLI and bridge tests.
+After building the app, run `./android/test/run.sh` with Maven and unzip
+installed for the Robolectric UI tests. The first run downloads the
+Android test framework.

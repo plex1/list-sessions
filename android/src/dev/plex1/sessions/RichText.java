@@ -13,7 +13,6 @@ final class RichText {
     private static final Pattern INLINE=Pattern.compile("`([^`\\n]+)`|\\*\\*([^*\\n]+)\\*\\*|\\[([^\\]\\n]+)\\]\\(([^)\\n]+)\\)");
     private static final Pattern HEADING=Pattern.compile("^(#{1,4})\\s+(.+)$");
     private static final Pattern BULLET=Pattern.compile("^(\\s*)([-*+]|\\d+[.)])\\s+(.+)$");
-    private static final Pattern TABLE_RULE=Pattern.compile("\\s*\\|?\\s*:?-{3,}:?\\s*\\|[| :\\-]+");
     private static final int FLAGS=Spanned.SPAN_EXCLUSIVE_EXCLUSIVE;
 
     private static void span(SpannableStringBuilder out, Object style, int start) {
@@ -45,20 +44,29 @@ final class RichText {
     static void message(Ui ui,LinearLayout box,String text) {
         String[] lines=text.replace("\r\n","\n").split("\n");
         SpannableStringBuilder body=new SpannableStringBuilder();
-        int panels=0;
+        int panels=0, cellsLeft=512;
         for(int i=0;i<lines.length;i++){
             String line=lines[i], trim=line.trim();
-            boolean table=i+1<lines.length && line.contains("|") && TABLE_RULE.matcher(lines[i+1]).matches();
-            if((trim.startsWith("```") || trim.startsWith("~~~") || table) && panels++<24){
+            boolean fenced=trim.startsWith("```") || trim.startsWith("~~~");
+            MarkdownTable table=fenced || panels>=24?null:MarkdownTable.parse(lines,i);
+            if((fenced || table!=null) && panels++<24){
                 prose(ui,box,body);
                 body=new SpannableStringBuilder();
-                String fence=table?"":trim.substring(0,3);
-                String language=table?"table":trim.substring(3).trim();
+                if(table!=null){
+                    String raw=TextUtils.join("\n",java.util.Arrays.copyOfRange(lines,i,table.end));
+                    // Bound native view counts for large, machine-generated reports.
+                    if(table.rows.size()<=cellsLeft/table.rules.size()){
+                        cellsLeft-=table.rows.size()*table.rules.size();
+                        table(ui,box,table,raw);
+                    }else code(ui,box,"table",raw);
+                    i=table.end-1;
+                    continue;
+                }
+                String fence=trim.substring(0,3);
+                String language=trim.substring(3).trim();
                 StringBuilder code=new StringBuilder();
-                if(table)i--;
                 while(++i<lines.length){
-                    if(table && !lines[i].contains("|")){i--;break;}
-                    if(!table && lines[i].trim().startsWith(fence))break;
+                    if(lines[i].trim().startsWith(fence))break;
                     if(code.length()>0)code.append('\n');
                     code.append(lines[i]);
                 }
@@ -103,7 +111,7 @@ final class RichText {
         v.setText(body);
         box.addView(v,ui.size(-1,-2));
     }
-    private static void code(Ui ui,LinearLayout box,String language,String text) {
+    private static LinearLayout panel(Ui ui,LinearLayout box,String language,String text) {
         ui.gap(box,10);
         LinearLayout panel=ui.box(false);
         panel.setBackground(ui.bg(DARK,12,LINE));
@@ -112,6 +120,41 @@ final class RichText {
         bar.addView(ui.clip(ui.small(language.isEmpty()?"CODE":language.toUpperCase(java.util.Locale.ROOT))),ui.flex());
         bar.addView(ui.button("Copy",GREEN,DARK,()->ui.copy(text)));
         panel.addView(bar);
+        box.addView(panel,ui.size(-1,-2));ui.gap(box,10);
+        return panel;
+    }
+    private static void table(Ui ui,LinearLayout box,MarkdownTable table,String raw){
+        LinearLayout panel=panel(ui,box,"Table",raw);
+        HorizontalScrollView pan=new HorizontalScrollView(ui);
+        pan.setFillViewport(true);pan.setScrollbarFadingEnabled(false);
+        TableLayout grid=new TableLayout(ui);
+        grid.setStretchAllColumns(true);
+        grid.setBackgroundColor(LINE);
+        for(int r=0;r<table.rows.size();r++){
+            TableRow row=new TableRow(ui);
+            row.setBackgroundColor(r==0?DARKGREEN:r%2==1?DARK:CARD);
+            for(int c=0;c<table.rules.size();c++){
+                String rule=table.rules.get(c);
+                int align=!rule.endsWith(":")?Gravity.START:rule.startsWith(":")?Gravity.CENTER_HORIZONTAL:Gravity.END;
+                TextView cell=ui.label("",14,r==0?GREEN:TEXT,r==0);
+                cell.setGravity(Gravity.TOP|align);
+                cell.setMaxWidth(ui.dp(224));cell.setMinWidth(ui.dp(48));
+                ui.pad(cell,11,10);cell.setLineSpacing(ui.dp(2),1);
+                cell.setTextIsSelectable(true);
+                if(r==0)cell.setAccessibilityHeading(true);
+                SpannableStringBuilder value=new SpannableStringBuilder();
+                if(c<table.rows.get(r).size())inline(value,table.rows.get(r).get(c));
+                cell.setText(value);
+                row.addView(cell,new TableRow.LayoutParams(-2,-2));
+            }
+            TableLayout.LayoutParams params=new TableLayout.LayoutParams(-1,-2);
+            params.bottomMargin=ui.dp(1);
+            grid.addView(row,params);
+        }
+        pan.addView(grid);panel.addView(pan,ui.size(-1,-2));
+    }
+    private static void code(Ui ui,LinearLayout box,String language,String text) {
+        LinearLayout panel=panel(ui,box,language,text);
         TextView v=ui.label("",14,TEXT,false);
         v.setTypeface(Typeface.MONOSPACE);v.setTextIsSelectable(true);v.setLineSpacing(ui.dp(2),1);
         v.setPadding(ui.dp(12),0,ui.dp(12),ui.dp(14));
@@ -126,6 +169,6 @@ final class RichText {
         pan.setHorizontalFadingEdgeEnabled(true);
         pan.setFadingEdgeLength(ui.dp(18));
         pan.setScrollbarFadingEnabled(false);
-        pan.addView(v);panel.addView(pan);box.addView(panel,ui.size(-1,-2));ui.gap(box,10);
+        pan.addView(v);panel.addView(pan);
     }
 }

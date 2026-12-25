@@ -21,6 +21,7 @@ final class SessionReader {
     private JSONArray messages=new JSONArray();
     private TextView grid;
     private boolean following=true, touching;
+    private int restoreY=-1;
     String requested="auto", version="";
 
     SessionReader(MainActivity ui, View keys) {
@@ -65,14 +66,23 @@ final class SessionReader {
     }
     void select(String mode){
         requested=mode;
+        restoreY=-1;
+        ui.saveLocation();
         if(!ui.polling && !ui.busy)ui.read();
+    }
+    void restore(String mode,int y){
+        requested=Arrays.asList(choices).contains(mode)?mode:"auto";
+        restoreY=y;
+    }
+    int position(){
+        return restoreY>=0?restoreY:following?-1:scroll.getScrollY();
     }
     private void follow() {
         if(following && !touching)scroll.post(()->{
             if(following && !touching)scroll.scrollTo(0,Math.max(0,content.getHeight()-scroll.getHeight()));
         });
     }
-    void jump(){following=true;follow();}
+    void jump(){restoreY=-1;following=true;follow();}
     private int font(boolean chat){return ui.prefs.getInt(chat?"readerSize":"terminalSize",chat?16:13);}
     private void resize(int delta){
         if(shown.isEmpty())return;
@@ -126,7 +136,16 @@ final class SessionReader {
             raw=text;
             grid.setText(TerminalText.render(raw));
         }
-        follow();
+        if(restoreY>=0 && !(requested.equals("auto") && !chat)){
+            int y=restoreY;
+            following=false;
+            ui.afterLayout(scroll,()->{
+                if(restoreY==y){restoreY=-1;scroll.scrollTo(0,y);}
+            });
+        }else{
+            restoreY=-1;
+            follow();
+        }
     }
 
     private void drawMessages(){

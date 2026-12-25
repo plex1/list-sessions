@@ -18,6 +18,9 @@ public class MainActivity extends Ui {
     Connection connection;
     String workspace="", address="", current="login", lastPage="tabs", query="", folder="";
     boolean active, busy, polling;
+    boolean recovering;
+    Runnable reconnect;
+    int restoreScroll=-1;
     SessionReader reader;
     int screen;
     JSONArray spaces=new JSONArray(), tabs=new JSONArray(), rows=new JSONArray();
@@ -41,16 +44,22 @@ public class MainActivity extends Ui {
     public void onCreate(Bundle state) {
         super.onCreate(state);
         prefs=getSharedPreferences("settings",MODE_PRIVATE);
-        folder=prefs.getString("folder","");
-        login("");
+        login("",true);
     }
-    public void onResume(){ super.onResume();active=true;handler.postDelayed(tick,2000); }
-    public void onPause(){active=false;handler.removeCallbacks(tick);super.onPause();}
+    public void onResume(){
+        super.onResume();active=true;
+        if(reconnect!=null)reconnect.run();
+        handler.post(tick);
+    }
+    public void onPause(){
+        saveLocation();
+        active=false;handler.removeCallbacks(tick);super.onPause();
+    }
     public void onDestroy(){ disconnect();io.shutdownNow();super.onDestroy(); }
     public void onBackPressed(){
         if(current.equals("terminal")) { if(lastPage.equals("tree")) tree();else home(); }
         else if(current.equals("tree"))home();
-        else if(current.equals("login") && connection!=null)login("");
+        else if(current.equals("login") && connection!=null)signOut();
         else super.onBackPressed();
     }
     void disconnect(){
@@ -61,11 +70,18 @@ public class MainActivity extends Ui {
     }
     void clear(String name) {
         screen++;
+        restoreScroll=-1;
         if(composer!=null && pane!=null)drafts.put(pane.optString("terminal"),composer.getText().toString());
         composer=null;reader=null;sessionBadges.clear();
         hideKeyboard(); current=name; page.removeAllViews();
     }
-    void login(String error){
+    void signOut(){
+        prefs.edit().remove("autoAddress").apply();
+        recovering=false;
+        login("",false);
+    }
+    void login(String error,boolean auto){
+        reconnect=null;
         disconnect();clear("login");
         rows=new JSONArray();tabs=new JSONArray();drafts.clear();pane=null;list=null;viewport=null;
         LinearLayout form=box(false);pad(form,24,24);page.addView(scroll(form),size(-1,-1));
@@ -83,12 +99,13 @@ public class MainActivity extends Ui {
         pass.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_PASSWORD);
         pass.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
         form.addView(pass);
-        gap(form,10);form.addView(label("Passwords are used for this connection only.",13,DIM,false));
+        gap(form,10);form.addView(label("Use the device key to reconnect automatically. Passwords are used once.",13,DIM,false));
         TextView msg=label(error,14,RED,false);pad(msg,0,12);form.addView(msg);
         TextView connect=button("Connect  →",BG,GREEN,()->{});
         form.addView(connect);
         click(connect,()->{
-            if(connection!=null){login("");return;}
+            if(connection!=null){signOut();return;}
+            reconnect=null;
             address=value(host);
             int at=address.indexOf('@');
             if(at<1||at>=address.length()-1){msg.setText("Enter user@host or user@host:port.");return;}
@@ -104,7 +121,9 @@ public class MainActivity extends Ui {
             final int sshPort=port;
             final String hostname=server, secret=pass.getText().toString();
             final String key="key/"+address, pin=prefs.getString(key,"");
-            prefs.edit().putString("address",address).apply();
+            SharedPreferences.Editor settings=prefs.edit().putString("address",address);
+            if(!secret.isEmpty())settings.remove("autoAddress");
+            settings.apply();
             hideKeyboard();host.setEnabled(false);pass.setEnabled(false);
             connect.setText("Connecting…    Cancel");msg.setText("");
             Connection c=new Connection();connection=c;
@@ -122,8 +141,10 @@ public class MainActivity extends Ui {
                             if(i==0||w.optBoolean("active"))workspace=w.optString("id");
                             if(saved.equals(w.optString("id"))){workspace=saved;break;}
                         }
-                        if(workspace.isEmpty()){login("Start a workspace in Herdr first.");return;}
-                        home();
+                        if(workspace.isEmpty()){login("Start a workspace in Herdr first.",false);return;}
+                        if(secret.isEmpty() && !pin.isEmpty())
+                            prefs.edit().putString("autoAddress",address).apply();
+                        restoreLocation();
                     });
                 }catch(Connection.Pin ex){
                     c.close();
@@ -137,7 +158,7 @@ public class MainActivity extends Ui {
                     });
                 }catch(Exception ex){
                     c.close();
-                    handler.post(()->{if(c==connection)login(message(ex));});
+                    handler.post(()->{if(c==connection)login(message(ex),false);});
                 }
             });
         });
@@ -150,8 +171,85 @@ public class MainActivity extends Ui {
         })));
         gap(form,10);form.addView(button("Forget saved host key",DIM,BG,()->{
             String saved=value(host);
-            confirm("Forget host key?",saved+" will require verification next time.","Forget",()->prefs.edit().remove("key/"+saved).apply());
+            if(connection!=null)return;
+            confirm("Forget host key?",saved+" will require verification next time.","Forget",
+                ()->prefs.edit().remove("key/"+saved).remove("autoAddress").apply());
         }));
+        if(auto && canReconnect(value(host))){
+            reconnect=()->connect.performClick();
+            if(active)reconnect.run();
+        }
+    }
+    boolean canReconnect(String host){
+        return !host.isEmpty() && host.equals(prefs.getString("autoAddress",""))
+            && !prefs.getString("key/"+host,"").isEmpty();
+    }
+    // Save navigation only. Never persist the screen contents, drafts or requests.
+    void saveLocation(){
+        if(current.equals("login") || workspace.isEmpty())return;
+        JSONObject location=obj("workspace",workspace,"page",current,"back",lastPage,
+            "folder",folder,"ancestors",ancestors,"query",query);
+        try{
+            if(current.equals("terminal")){
+                location.put("pane",pane.optString("id",pane.optString("pane")))
+                    .put("terminal",pane.optString("terminal")).put("session",pane.optString("session"))
+                    .put("agent",pane.optString("agent")).put("view",reader.requested)
+                    .put("scroll",reader.position());
+            }else location.put("scroll",restoreScroll>=0?restoreScroll:viewport.getScrollY());
+        }catch(JSONException e){throw new IllegalArgumentException(e);}
+        String key="location/"+address, encoded=location.toString();
+        if(!encoded.equals(prefs.getString(key,"")))
+            prefs.edit().putString("ws/"+address,workspace).putString(key,encoded).apply();
+    }
+    void restoreLocation(){
+        final JSONObject saved;
+        try{saved=new JSONObject(prefs.getString("location/"+address,"{}"));}
+        catch(JSONException invalid){home();return;}
+        folder=saved.optString("folder",prefs.getString("folder",""));
+        query=saved.optString("query");ancestors=saved.optBoolean("ancestors");
+        if(!workspace.equals(saved.optString("workspace"))){home();return;}
+        int position=saved.optInt("scroll",-1);
+        switch(saved.optString("page")){
+            case "terminal":
+                call(obj("op","tabs"),data->restorePane(saved,data.optJSONArray("tabs")));
+                break;
+            case "tree": tree(position);break;
+            default: home(position);
+        }
+    }
+    void restorePane(JSONObject saved,JSONArray fresh){
+        tabs=fresh;
+        for(int i=0;i<tabs.length();i++){
+            JSONObject tab=tabs.optJSONObject(i);
+            JSONArray ps=tab.optJSONArray("panes");
+            for(int j=0;j<ps.length();j++){
+                JSONObject candidate=ps.optJSONObject(j);
+                if(!workspace.equals(candidate.optString("workspace"))
+                        || !saved.optString("pane").equals(candidate.optString("id"))
+                        || !saved.optString("terminal").equals(candidate.optString("terminal"))
+                        || !saved.optString("agent").equals(candidate.optString("agent"))
+                        || !saved.optString("session").equals(candidate.optString("session")))continue;
+                lastPage="tree".equals(saved.optString("back"))?"tree":"tabs";
+                terminal(candidate,tab.optString("name"),saved);
+                return;
+            }
+        }
+        home();toast("The previous pane has closed or changed. Choose a tab.");
+    }
+    void restoreListPosition(){
+        if(restoreScroll<0)return;
+        ScrollView target=viewport;
+        int y=restoreScroll;
+        restoreScroll=-1;
+        afterLayout(target,()->target.scrollTo(0,y));
+    }
+    void connectionLost(String error){
+        saveLocation();
+        boolean retry=!recovering && canReconnect(address);
+        recovering=retry;
+        String warning="Check the pane before repeating an action.";
+        if(retry && busy)toast("Connection lost. "+warning);
+        login(error+"\n"+warning,retry);
     }
     String message(Throwable ex){
         String m=ex.getMessage();
@@ -172,12 +270,19 @@ public class MainActivity extends Ui {
         Connection c=connection;if(c==null)return;
         if(background)polling=true;else busy=true;
         int token=screen;
+        // A stale SSH channel after sleep can leave a read waiting for keepalives.
+        // Only time out read-only polls. Never retry a command on a new connection.
+        Runnable timeout=()->{
+            if(c==connection && polling && !busy)connectionLost("The workspace stopped responding.");
+        };
+        if(background)handler.postDelayed(timeout,15000);
         try{req.put("workspace",workspace);}catch(JSONException e){throw new IllegalArgumentException(e);}
         io.execute(()->{
             try{
                 JSONObject result=c.request(req);
                 handler.post(()->{
                     if(c!=connection)return;
+                    recovering=false;
                     if(background)polling=false;else busy=false;
                     if(token==screen)done.accept(result);
                 });
@@ -186,12 +291,14 @@ public class MainActivity extends Ui {
                     if(c!=connection)return;
                     if(background)polling=false;else busy=false;
                     if(token==screen){
-                        if(req.optString("op").equals("read"))home();
+                        if(req.optString("op").equals("read")||current.equals("login"))home();
                         dialog("Request stopped").setMessage(message(e)).setPositiveButton("OK",null).show();
                     }
                 });
             } catch(Exception e){
-                handler.post(()->{if(c==connection)login(message(e)+"\nCheck the tab before repeating an action.");});
+                handler.post(()->{if(c==connection)connectionLost(message(e));});
+            } finally {
+                if(background)handler.removeCallbacks(timeout);
             }
         });
     }
@@ -227,13 +334,15 @@ public class MainActivity extends Ui {
         boolean tree=current.equals("tree");
         nav.addView(button("Tabs",tree?DIM:GREEN,tree?CARD:DARKGREEN,this::home),flex());
         nav.addView(button("Sessions",tree?GREEN:DIM,tree?DARKGREEN:CARD,this::tree),flex());
-        nav.addView(button("Host",DIM,CARD,()->confirm(address,"Disconnect this phone? Your Herdr tabs and agents will keep running.","Disconnect",()->login(""))),flex());
+        nav.addView(button("Host",DIM,CARD,()->confirm(address,"Disconnect this phone? Your Herdr tabs and agents will keep running.","Disconnect",this::signOut)),flex());
         page.addView(nav);
     }
-    void home(){
-        clear("tabs");top("Live tabs","＋  New",this::newTab);
+    void home(){home(-1);}
+    void home(int position){
+        clear("tabs");restoreScroll=position;top("Live tabs","＋  New",this::newTab);
         list=box(false);pad(list,14,4);viewport=scroll(list); page.addView(viewport,fill());nav();
         drawTabs();if(!busy)updateTabs();
+        saveLocation();
     }
     void updateTabs(){
         poll(obj("op","tabs"),data->{
@@ -265,6 +374,7 @@ public class MainActivity extends Ui {
             }
             list.addView(card);gap(list,10);
         }
+        if(tabs.length()>0)restoreListPosition();
     }
     void newTab(){
         String[] types={"Claude","Codex","Terminal","list-sessions -i"};
@@ -284,7 +394,10 @@ public class MainActivity extends Ui {
     }
     String terminalName;
     void terminal(JSONObject target,String title) {
-        if(!current.equals("terminal"))lastPage=current;
+        terminal(target,title,null);
+    }
+    void terminal(JSONObject target,String title,JSONObject saved) {
+        if(current.equals("tabs")||current.equals("tree"))lastPage=current;
         clear("terminal"); terminalName=title;
         String nextWorkspace=target.optString("workspace",workspace);
         if(!nextWorkspace.equals(workspace)){workspace=nextWorkspace;tabs=new JSONArray();}
@@ -309,6 +422,7 @@ public class MainActivity extends Ui {
             b.setMinWidth(dp(46));strip.addView(b);gap(strip,5);
         }
         hs.addView(strip);reader=new SessionReader(this,hs);
+        if(saved!=null)reader.restore(saved.optString("view","auto"),saved.optInt("scroll",-1));
         LinearLayout compose=box(true);pad(compose,8,7);
         composer=field("Message or input",drafts.getOrDefault(pane.optString("terminal"),""));
         composer.setSingleLine(false);composer.setMaxLines(5);composer.setHorizontallyScrolling(false);
@@ -317,7 +431,7 @@ public class MainActivity extends Ui {
         compose.addView(composer,flex());gap(compose,6);
         compose.addView(button("Paste",DIM,CARD,()->send(true)));gap(compose,5);
         compose.addView(button("Send",BG,GREEN,()->send(false)));page.addView(compose);
-        read();
+        saveLocation();read();
     }
     JSONObject terminalRequest(String op,Object... kv){
         JSONObject req=obj(kv);
@@ -337,6 +451,7 @@ public class MainActivity extends Ui {
                 terminalName=r.optString("name");terminalTitle.setText(terminalName);
             }
             reader.display(r,mode);
+            saveLocation();
             String st=status(pane);
             state.setText("●  "+st+"   "+pane.optString("id"));
             state.setTextColor(tint(st));
@@ -391,8 +506,9 @@ public class MainActivity extends Ui {
     }
 
     boolean ancestors;
-    void tree(){
-        clear("tree");top("Sessions","Refresh",this::loadTree);
+    void tree(){tree(-1);}
+    void tree(int position){
+        clear("tree");restoreScroll=position;top("Sessions","Refresh",this::loadTree);
         LinearLayout filter=box(true);pad(filter,14,2);
         EditText search=field("Search name, path or ID",query);
         filter.addView(search,flex());gap(filter,8);filter.addView(secondary("Folder",this::folderDialog));
@@ -402,6 +518,7 @@ public class MainActivity extends Ui {
         observe(search,s->{query=s;drawTree();});
         if(rows.length()>0)drawTree();
         if(!busy)loadTree();
+        saveLocation();
     }
     void folderDialog(){
         LinearLayout form=box(false);pad(form,20,10);EditText dir=field("Blank for all projects",folder);
@@ -411,7 +528,7 @@ public class MainActivity extends Ui {
         dialog("Project directory").setView(form).setNegativeButton("Cancel",null)
             .setPositiveButton("Load",(d,i)->{
                 folder=value(dir);ancestors=parent.isChecked();
-                prefs.edit().putString("folder",folder).apply();loadTree();
+                saveLocation();loadTree();
             }).show();
     }
     void loadTree(){
@@ -493,6 +610,7 @@ public class MainActivity extends Ui {
         }
         caption.setText(count+(count==1?" session":" sessions")+"   ·   "+(folder.isEmpty()?"All projects":folder));
         if(count==0)list.addView(label("No matches. Try another directory or clear your search.",15,DIM,false));
+        restoreListPosition();
     }
     void details(JSONObject row){
         call(obj("op","details","id",row.optString("id")),data->{

@@ -1,0 +1,21 @@
+<project xmlns="http://maven.apache.org/POM/4.0.0">
+    <modelVersion>4.0.0</modelVersion>
+    <groupId>dev.plex1.sessions</groupId>
+    <artifactId>reader-tests</artifactId>
+    <version>1</version>
+    <repositories>
+        <repository><id>central</id><url>https://repo.maven.apache.org/maven2</url></repository>
+        <repository><id>google</id><url>https://dl.google.com/dl/android/maven2</url></repository>
+    </repositories>
+    <dependencies>
+        <dependency>
+            <groupId>junit</groupId><artifactId>junit</artifactId><version>4.13.2</version>
+        </dependency>
+        <dependency>
+            <groupId>org.robolectric</groupId><artifactId>robolectric</artifactId><version>4.14.1</version>
+        </dependency>
+        <dependency>
+            <groupId>org.robolectric</groupId><artifactId>android-all</artifactId><version>14-robolectric-10818077</version>
+        </dependency>
+    </dependencies>
+</project>

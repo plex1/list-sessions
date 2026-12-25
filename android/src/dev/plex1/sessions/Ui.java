@@ -80,6 +80,16 @@ abstract class Ui extends Activity {
         View v=getCurrentFocus();
         if(v!=null) ((InputMethodManager)getSystemService(INPUT_METHOD_SERVICE)).hideSoftInputFromWindow(v.getWindowToken(),0);
     }
+    void afterLayout(View view,Runnable action) {
+        ViewTreeObserver observer=view.getViewTreeObserver();
+        observer.addOnPreDrawListener(new ViewTreeObserver.OnPreDrawListener(){
+            public boolean onPreDraw(){
+                (observer.isAlive()?observer:view.getViewTreeObserver()).removeOnPreDrawListener(this);
+                action.run();
+                return true;
+            }
+        });
+    }
     ScrollView scroll(LinearLayout content) {
         ScrollView sc=new ScrollView(this);sc.setFillViewport(true);
         sc.addView(content,new ScrollView.LayoutParams(-1,-2));return sc;
