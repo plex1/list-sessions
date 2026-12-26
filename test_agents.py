@@ -196,6 +196,18 @@ class AgentTests(base.SessionFixture):
                     stdout=data, returncode=0)), self.assertRaises(sessions.SessionError):
                 sessions.codex_turn(self.repo, "test")
 
+    def test_codex_herdr_launch_preserves_subcommands_and_session_id(self):
+        ref = write_codex(self.repo)
+        with patch.dict(os.environ, HERDR_ENV="1"), \
+                patch.object(sessions, "herdr_codex_args", return_value=["--no-daemon"]), \
+                patch("subprocess.run", return_value=Mock(returncode=0)) as proc:
+            for action in ("resume", "fork"):
+                sessions.open_agent(ref, fork=action == "fork")
+                self.assertEqual(proc.call_args.args[0],
+                                 ["codex", "--no-daemon", action, "-C", ref["cwd"], ref["id"]])
+            sessions.open_agent(ref, fresh=True)
+            self.assertEqual(proc.call_args.args[0], ["codex", "--no-daemon", "-C", ref["cwd"]])
+
     def test_codex_json_transport_and_resume(self):
         ref = write_codex(self.repo)
         sid = str(uuid.uuid4())

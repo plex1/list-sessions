@@ -7,6 +7,7 @@ import runpy
 import shlex
 import subprocess
 import sys
+import uuid
 from collections import deque
 from pathlib import Path
 from types import SimpleNamespace
@@ -33,8 +34,47 @@ def selected(items, field, value):
     raise Error("This item is no longer available. Refresh the list.")
 
 
+def codex_process_session(p, proc=Path("/proc")):
+    """Recover an unreported ID only from the foreground TUI's own writer."""
+    try:
+        info = h("pane", "process-info", "--pane", p["pane_id"])["process_info"]
+        if info["pane_id"] != p["pane_id"]:
+            return None
+        processes = [f for f in info["foreground_processes"] if f.get("name") == "codex"]
+        if len(processes) != 1:
+            return None
+        root = proc / str(int(processes[0]["pid"]))
+        if b"--no-daemon" not in (root / "cmdline").read_bytes().split(b"\0"):
+            return None
+        files = set()
+        for fd in (root / "fd").iterdir():
+            try:
+                files.add(Path(os.readlink(fd)))
+            except FileNotFoundError:
+                continue  # A descriptor closed while we enumerated the process.
+        ids = set()
+        for path in files:
+            if s.CODEX_HOME / "sessions" not in path.parents or not path.match("rollout-*.jsonl"):
+                continue
+            sid = str(uuid.UUID(path.stem[-36:]))
+            if s.CODEX_HOME / "thread-writer-locks" / (sid + ".lock") not in files:
+                continue
+            with path.open("rb") as stream:
+                header = json.loads(stream.readline(256 * 1024))
+            meta = header["payload"]
+            if (header["type"] == "session_meta" and meta["id"] == sid
+                    and not isinstance(meta.get("source"), dict)):
+                ids.add(sid)
+        if len(ids) == 1:
+            return "codex", ids.pop()
+    except (Error, OSError, ValueError, TypeError, KeyError, AttributeError):
+        return None
+
+
 def pane_info(p):
     key = s.live_pane_key(p)
+    if not key and p.get("agent") == "codex":
+        key = codex_process_session(p)
     return dict(id=p["pane_id"], terminal=p["terminal_id"], tab=p["tab_id"], workspace=p["workspace_id"],
                 agent=p.get("agent") or "", status=p.get("agent_status") or "unknown",
                 session=key[1] if key else "", cwd=p.get("foreground_cwd") or p.get("cwd") or "")
@@ -296,6 +336,8 @@ class Bridge:
             if not label.isprintable():
                 raise Error("Invalid tab label.")
             cwd = directory(req)
+            if kind == "codex":
+                commands[kind] = shlex.join(["codex", *s.herdr_codex_args()])
             pane = h("tab", "create", "--workspace", ws, "--cwd", cwd,
                      "--label", label, "--no-focus")["root_pane"]
             if commands[kind]:

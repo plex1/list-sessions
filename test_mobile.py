@@ -92,6 +92,46 @@ class MobileTests(SessionFixture):
             self.assertEqual(self.read(view="auto")["messages"],
                              [dict(role="user", text="show tests"), dict(role="assistant", text="reply")])
 
+    def test_codex_chat_without_a_hook_needs_one_foreground_writer(self):
+        from test_agents import write_codex
+        proc = self.repo.parent / "proc"
+        fd = proc / "123/fd"
+        fd.mkdir(parents=True)
+        args = fd.parent / "cmdline"
+        args.write_bytes(b"codex\0--no-daemon\0")
+        home = self.repo.parent / "codex"
+        self.panes[0] = dict(pane(1), agent="codex")
+        info = dict(pane_id="w1:p1", foreground_processes=[dict(pid=123, name="codex")])
+
+        def cli(*argv):
+            if argv == ("pane", "process-info", "--pane", "w1:p1"):
+                return dict(process_info=info)
+            return self.cli(*argv)
+
+        def writer(n, **kw):
+            ref = write_codex(self.repo, **kw)
+            (fd / str(n)).symlink_to(next(home.rglob("*" + ref["id"] + ".jsonl")))
+            (fd / str(n+1)).symlink_to(home / "thread-writer-locks" / (ref["id"] + ".lock"))
+            return ref["id"]
+
+        lookup = mobile["codex_process_session"]
+        with patch.object(s, "CODEX_HOME", home), patch.dict(
+                self.api, h=cli, codex_process_session=lambda p: lookup(p, proc)):
+            sid = writer(4)
+            writer(6, source={"subagent": {"other": "guardian"}})
+            result = self.read(view="auto", session="ignored")
+            self.assertEqual(result["pane"]["session"], sid)
+            self.assertEqual(result["messages"][-1]["text"], "verified")
+            args.write_bytes(b"codex\0")
+            self.assertIsNone(lookup(self.panes[0], proc))
+            args.write_bytes(b"codex\0--no-daemon\0")
+            writer(8)
+            self.assertIsNone(lookup(self.panes[0], proc))
+            (fd / "9").unlink()
+            self.assertEqual(lookup(self.panes[0], proc), ("codex", sid))
+            (fd / "5").unlink()
+            self.assertIsNone(lookup(self.panes[0], proc))
+
     def test_chat_does_not_reuse_previous_occupants_transcript(self):
         original = self.read(view="chat")["messages"]
         other = dict(self.parent, id="eafdd167-2519-45b5-8503-6d7ba3e16db6")
@@ -206,7 +246,20 @@ class MobileTests(SessionFixture):
         with self.assertRaises(s.SessionError):
             self.ask("directories",recent="not an array")
 
-    def test_directory_dropdown_uses_launch_location_and_new_tab_uses_exact_path(self):
+    def test_codex_tab_keeps_session_start_in_the_new_pane(self):
+        for help_text, expected in [(b"Options:\n  --no-daemon  Run locally", "codex --no-daemon"),
+                                    (b"Options:\n  --help", "codex")]:
+            with self.subTest(help_text=help_text), patch("subprocess.run", return_value=Mock(
+                    stdout=help_text, returncode=0)) as probe:
+                self.ask("new", kind="codex", label="Session", cwd=str(self.repo))
+                self.assertEqual(probe.call_args.args[0], ["codex", "--help"])
+                self.assertEqual(self.calls[-1], ("pane", "run", "w1:p2", expected))
+        with patch("subprocess.run", side_effect=FileNotFoundError):
+            self.ask("new", kind="codex", label="Session", cwd=str(self.repo))
+            self.assertEqual(self.calls[-1][-1], "codex")
+
+    @patch.object(s, "herdr_codex_args", return_value=[])
+    def test_directory_dropdown_uses_launch_location_and_new_tab_uses_exact_path(self, probe):
         nested = self.repo / "nested"
         nested.mkdir()
         log = next(self.marker_dir.glob("*/*.jsonl"))
@@ -223,6 +276,7 @@ class MobileTests(SessionFixture):
                                            "--label","Session","--no-focus"))
             if kind!="shell":
                 self.assertNotIn(str(self.repo),self.calls[1][-1])
+        probe.assert_called_once_with()
         self.calls.clear()
         with self.assertRaisesRegex(s.SessionError,"does not exist"):
             self.ask("new",kind="claude",label="Session",cwd=str(nested/"missing"))

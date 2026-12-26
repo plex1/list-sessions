@@ -181,6 +181,13 @@ from the same checkout and reconnect.
   original text. Very large tables fall back to plain text to limit
   memory use. This view shows
   up to 40 recent messages and leaves out tool calls and terminal controls.
+- A new session can start in **Live**. Send your first message there.
+  Automatic mode switches to **Chat** once the agent saves a message and
+  Herdr reports its session ID. New Codex tabs use `--no-daemon` when
+  available so the session ID goes to the tab that opened it.
+  If Herdr has no ID, the Linux helper checks for a single saved conversation
+  and its matching writer lock open in that tab's Codex process. It stays in
+  Live if it can't identify the conversation.
 - **Live** shows the current screen, including tool progress, prompts and
   the key bar. It keeps the desktop columns and colors. Swipe sideways for
   wide lines. Shells and panes without a matching transcript open here.

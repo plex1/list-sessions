@@ -1389,6 +1389,19 @@ def resume_args(ref):
     return ["claude", "--resume", ref["id"]]
 
 
+def herdr_codex_args():
+    """Keep SessionStart in this pane's environment on daemon-capable Codex."""
+    # A shared server can report the new ID to the pane that started it.
+    try:
+        help_text = subprocess.run(["codex", "--help"], stdin=subprocess.DEVNULL,
+                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=3)
+        if help_text.returncode == 0 and b"--no-daemon" in help_text.stdout.split():
+            return ["--no-daemon"]
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return []
+
+
 def open_agent(ref, prompt=None, directories=(), *, fresh=False, fork=False):
     """Open the interactive CLI in the original session's launch directory."""
     cwd = ref["cwd"]
@@ -1405,6 +1418,8 @@ def open_agent(ref, prompt=None, directories=(), *, fresh=False, fork=False):
         cmd = ["codex", "-C", cwd] if fresh else resume_args(ref)
         if fork:
             cmd[1] = "fork"
+        if os.environ.get("HERDR_ENV") == "1":
+            cmd[1:1] = herdr_codex_args()
         for directory in directories:
             cmd.extend(["--add-dir", directory])
         if prompt:
