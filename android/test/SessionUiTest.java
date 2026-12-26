@@ -27,6 +27,39 @@ public class SessionUiTest {
     }
     @After public void close(){ui.io.shutdownNow();}
 
+    @Test public void recentDirectoriesAreMostRecentFirstAndPerHost(){
+        ui.prefs.edit().putString("dir/"+ui.address,"/legacy").apply();
+        assertEquals("/legacy",ui.directoryHistory().optString(0));
+        ui.rememberDirectory("/new folder",ui.directoryHistory());
+        ui.rememberDirectory("/legacy",ui.directoryHistory());
+        assertEquals(2,ui.directoryHistory().length());
+        assertEquals("/legacy",ui.directoryHistory().optString(0));
+        assertEquals("/new folder",ui.directoryHistory().optString(1));
+        ui.address="someone@another";
+        assertEquals(0,ui.directoryHistory().length());
+    }
+    @Test public void newSessionDropdownSelectsFullPathAndAllowsCustomInput() throws Exception {
+        JSONArray paths=new JSONArray().put("/first/spire-hdl").put("/second folder/spire-hdl").put("/repo/tool");
+        DirectoryField dir=new DirectoryField(ui,"Working directory","~",paths);
+        assertEquals(2,dir.paths.matches("SPIRE").size());
+        assertEquals("/second folder/spire-hdl",dir.paths.matches("folder/spire").get(0));
+        assertEquals(3,dir.paths.matches("").size());
+        android.app.AlertDialog dialog=ui.dialog("Codex").setView(dir).show();
+        try{
+            dir.getChildAt(1).performClick();
+            for(int i=0;i<50 && !dir.input.isPopupShowing();i++){
+                Thread.sleep(10);
+                Shadows.shadowOf(android.os.Looper.getMainLooper()).idle();
+            }
+            assertTrue(dir.input.isPopupShowing());
+            ListPopupWindow popup=org.robolectric.shadows.ShadowListPopupWindow.getLatestListPopupWindow();
+            assertTrue(popup.performItemClick(1));
+            assertEquals("/second folder/spire-hdl",ui.value(dir.input));
+            dir.input.setText("/different path",false);
+            assertEquals("/different path",ui.value(dir.input));
+        }finally{dialog.dismiss();}
+    }
+
     private URLSpan[] links(TextView view){
         Spanned text=(Spanned)view.getText();
         return text.getSpans(0,text.length(),URLSpan.class);

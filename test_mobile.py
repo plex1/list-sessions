@@ -183,6 +183,51 @@ class MobileTests(SessionFixture):
                     self.ask("stats",period=invalid)
         self.assertFalse(self.calls)
 
+    def test_directory_dropdown_includes_both_agents_live_and_recent_paths(self):
+        from test_agents import write_codex
+        recent, codex, live, linked = [self.repo.parent/name for name in ("old folder","codex project","live","linked")]
+        for folder in (recent, codex, live, linked):
+            folder.mkdir()
+        write_codex(codex)
+        self.panes[0].update(cwd=str(self.repo), foreground_cwd=str(live))
+        alias = self.repo.parent / "duplicate"
+        alias.symlink_to(self.repo)
+        missing = self.repo.parent / "deleted"
+        ref = dict(self.parent, cwd=str(linked), project=s.encode(linked))
+        link = dict(child=ref, parent=self.parent, main=self.parent)
+        with patch.object(s,"load_links",return_value={"id":link}):
+            result = self.ask("directories",recent=[str(missing), str(recent), str(alias), str(self.repo)])
+        self.assertEqual(result["recent"],[str(recent),str(self.repo)])
+        self.assertEqual(result["paths"][:2],result["recent"])
+        self.assertEqual(set(result["paths"]),set(map(str,[recent,self.repo,codex,live,linked,Path.home()])))
+        self.assertEqual(len(result["paths"]),len(set(result["paths"])))
+        self.assertEqual(self.calls,[("pane","list")])
+        self.assertNotIn("review changes",json.dumps(result))
+        with self.assertRaises(s.SessionError):
+            self.ask("directories",recent="not an array")
+
+    def test_directory_dropdown_uses_launch_location_and_new_tab_uses_exact_path(self):
+        nested = self.repo / "nested"
+        nested.mkdir()
+        log = next(self.marker_dir.glob("*/*.jsonl"))
+        with log.open("a") as stream:
+            print(json.dumps(dict(type="assistant",cwd=str(nested))),file=stream)
+        choices = self.ask("directories")["paths"]
+        self.assertIn(str(self.repo),choices)
+        self.assertNotIn(str(nested),choices)
+        for kind in ("claude","codex","shell","picker"):
+            self.calls.clear()
+            result=self.ask("new",kind=kind,label="Session",cwd=str(self.repo))
+            self.assertEqual(result["cwd"],str(self.repo))
+            self.assertEqual(self.calls[0],("tab","create","--workspace","w1","--cwd",str(self.repo),
+                                           "--label","Session","--no-focus"))
+            if kind!="shell":
+                self.assertNotIn(str(self.repo),self.calls[1][-1])
+        self.calls.clear()
+        with self.assertRaisesRegex(s.SessionError,"does not exist"):
+            self.ask("new",kind="claude",label="Session",cwd=str(nested/"missing"))
+        self.assertFalse(self.calls)
+
     def test_busy_handover_asks_in_mobile_terminal_before_starting(self):
         self.panes[0]["agent_status"] = "working"
         self.ask("tree", cwd=str(self.repo))

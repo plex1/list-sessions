@@ -103,8 +103,16 @@ launches an agent. Check the pane before repeating an interrupted action.
 ## Use your workspace
 
 - **Tabs** lists open tabs and their panes, including shells. Tap the workspace
-  name at the top to change workspaces. **New** opens a Claude, Codex, shell
-  or interactive picker tab in a directory you choose.
+  name at the top to change workspaces.
+- On **Tabs** or **Sessions**, tap **＋ New** and choose Claude, Codex,
+  Terminal or the interactive picker. Tap **▾** beside **Working directory**
+  to see previous folders on this SSH host. Recent phone launches come
+  first, followed by Claude and Codex history, linked worktrees and open
+  Herdr panes. Closed sessions count too. The picker skips missing folders.
+  Type any part of a path to filter the list, or enter a new path directly.
+  Check the full path, edit the tab name and tap **Open**. The next launch
+  defaults to your last successful choice. **Sessions → Folder** offers the
+  same dropdown for filtering the session tree.
 - Tap a pane to read it. **Switch** moves between panes. Selecting a pane
   on the phone leaves desktop focus
   alone. Use **••• → Show on desktop** to focus the tab there. The menu also

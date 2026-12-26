@@ -305,6 +305,13 @@ public class MainActivity extends Ui {
                     if(c!=connection)return;
                     if(background)polling=false;else busy=false;
                     if(token==screen){
+                        if(req.optString("op").equals("directories")){
+                            // Older helpers can still launch typed paths and phone history.
+                            JSONArray recent=req.optJSONArray("recent");
+                            done.accept(obj("paths",recent,"recent",recent));
+                            toast("Update list-sessions-mobile to include previous session folders.");
+                            return;
+                        }
                         if(stats!=null && req.optString("op").equals("stats")){
                             stats.unavailable(message(e));return;
                         }
@@ -343,6 +350,9 @@ public class MainActivity extends Ui {
         LinearLayout text=box(false);text.addView(title(title));gap(text,4);
         text.addView(clip(label("●  "+spaceName()+"  ▾",13,GREEN,true)));click(text,this::chooseSpace);
         bar.addView(text,flex());gap(bar,8);
+        if(current.equals("tree")){
+            bar.addView(secondary("＋ New",this::newTab));gap(bar,6);
+        }
         bar.addView(secondary(action,fn));
         page.addView(bar);
     }
@@ -405,20 +415,52 @@ public class MainActivity extends Ui {
         }
         if(tabs.length()>0)restoreListPosition();
     }
+    JSONArray directoryHistory(){
+        LinkedHashSet<String> recent=new LinkedHashSet<>();
+        String last=prefs.getString("dir/"+address,"");
+        if(!last.isEmpty())recent.add(last);
+        try{
+            JSONArray saved=new JSONArray(prefs.getString("dirHistory/"+address,"[]"));
+            for(int i=0;i<saved.length();i++)recent.add(saved.getString(i));
+        }catch(JSONException invalid){/* Keep the last path from earlier versions. */}
+        return new JSONArray(recent);
+    }
+    void rememberDirectory(String cwd,JSONArray previous){
+        LinkedHashSet<String> recent=new LinkedHashSet<>();
+        recent.add(cwd);
+        for(int i=0;i<previous.length();i++)recent.add(previous.optString(i));
+        prefs.edit().putString("dir/"+address,cwd)
+            .putString("dirHistory/"+address,new JSONArray(recent).toString()).apply();
+    }
+    void directories(Consumer<JSONObject> done){
+        call(obj("op","directories","recent",directoryHistory()),done);
+    }
     void newTab(){
         String[] types={"Claude","Codex","Terminal","list-sessions -i"};
         String[] cmds={"claude","codex","shell","picker"};
-        options("New Herdr tab",types,i->{
-            LinearLayout v=box(false);pad(v,22,10);
-            EditText name=field("Tab name",types[i]),dir=field("Working directory",prefs.getString("dir/"+address,"~"));
-            v.addView(small("TAB NAME"));gap(v,6);v.addView(name);gap(v,14);
-            v.addView(small("WORKING DIRECTORY"));gap(v,6);v.addView(dir);
-            dialog(types[i]).setView(v).setNegativeButton("Cancel",null).setPositiveButton("Open",(d,x)->{
-                String cwd=value(dir);
-                call(obj("op","new","kind",cmds[i],"cwd",cwd,"label",value(name)),p->{
-                    prefs.edit().putString("dir/"+address,cwd).apply();terminal(p,value(name));
-                });
-            }).show();
+        options("New session or tab",types,i->directories(data->newTabForm(types[i],cmds[i],data)));
+    }
+    void newTabForm(String title,String kind,JSONObject data){
+        JSONArray recent=data.optJSONArray("recent");
+        LinearLayout v=box(false);pad(v,22,10);
+        DirectoryField dir=new DirectoryField(this,"Working directory",recent.optString(0,"~"),data.optJSONArray("paths"));
+        EditText name=field("Tab name",title);
+        v.addView(small("WORKING DIRECTORY"));gap(v,6);v.addView(dir);
+        gap(v,6);v.addView(label("Search previous folders or enter a path.",13,DIM,false));gap(v,16);
+        v.addView(small("TAB NAME"));gap(v,6);v.addView(name);
+        AlertDialog form=dialog(title).setView(scroll(v)).setNegativeButton("Cancel",null)
+            .setPositiveButton("Open",null).create();
+        form.show();
+        form.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(button->{
+            String cwd=value(dir.input),tab=value(name);
+            if(cwd.isEmpty()){dir.input.setError("Choose or enter a directory.");return;}
+            if(tab.isEmpty()){name.setError("Enter a tab name.");return;}
+            if(busy)return;
+            form.dismiss();
+            call(obj("op","new","kind",kind,"cwd",cwd,"label",tab),p->{
+                rememberDirectory(p.optString("cwd",cwd),recent);
+                terminal(p,tab);
+            });
         });
     }
     String terminalName;
@@ -580,13 +622,17 @@ public class MainActivity extends Ui {
         saveLocation();
     }
     void folderDialog(){
-        LinearLayout form=box(false);pad(form,20,10);EditText dir=field("Blank for all projects",folder);
+        directories(data->folderDialog(data.optJSONArray("paths")));
+    }
+    void folderDialog(JSONArray paths){
+        LinearLayout form=box(false);pad(form,20,10);
+        DirectoryField dir=new DirectoryField(this,"Blank for all projects",folder,paths);
         CheckBox parent=new CheckBox(this);parent.setText("Include parent sessions that visited this checkout");
         parent.setChecked(ancestors);
         form.addView(dir);form.addView(parent);
         dialog("Project directory").setView(form).setNegativeButton("Cancel",null)
             .setPositiveButton("Load",(d,i)->{
-                folder=value(dir);ancestors=parent.isChecked();
+                folder=value(dir.input);ancestors=parent.isChecked();
                 saveLocation();loadTree();
             }).show();
     }

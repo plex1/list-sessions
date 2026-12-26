@@ -186,6 +186,72 @@ def directory(req):
     return str(cwd)
 
 
+def claude_directory(path):
+    """Find the launch directory without loading every message in a project."""
+    first = None
+    with path.open("rb") as stream:
+        for line in stream:
+            if b'"cwd"' not in line or line.startswith(b'{"type":"api-'):
+                continue
+            try:
+                entry = json.loads(line)
+            except (ValueError, RecursionError):
+                continue
+            if not isinstance(entry, dict) or entry.get("isSidechain"):
+                continue
+            cwd = entry.get("cwd")
+            if isinstance(cwd, str) and os.path.isabs(cwd):
+                first = first or cwd
+                if s._encode_raw(cwd) == path.parent.name:
+                    return cwd
+    return first
+
+
+def directory_choices(recent):
+    """Return existing directories on this SSH host. Never send transcript text."""
+    if not isinstance(recent, list):
+        raise Error("Invalid directory history.")
+    choices = {}
+
+    def include(value):
+        if not isinstance(value, str) or not value.isprintable() or len(value) > 4096:
+            return
+        if not (value == "~" or value.startswith(("~/", "/"))):
+            return
+        try:
+            folder = Path(value).expanduser().resolve()
+            if folder.is_dir() and os.access(folder, os.X_OK):
+                choices[str(folder)] = None
+        except (OSError, ValueError, RuntimeError):
+            pass  # A worktree or a mount can disappear between uses.
+
+    for value in recent:
+        include(value)
+    saved = list(choices)
+    history = []
+    for _, cwd, path in s.codex_files():
+        try:
+            history.append((path.stat().st_mtime_ns, cwd))
+        except OSError:
+            continue
+    for path in s.ROOT.glob("*/*.jsonl"):
+        try:
+            history.append((path.stat().st_mtime_ns, claude_directory(path)))
+        except OSError:
+            continue
+    for _, cwd in sorted(history, key=lambda item: item[0], reverse=True):
+        include(cwd)
+    for link in s.load_links().values():
+        for ref in ("child", "parent", "main"):
+            include(link[ref]["cwd"])
+        include(link.get("worktree"))
+    for pane in h("pane", "list")["panes"]:
+        include(pane.get("foreground_cwd"))
+        include(pane.get("cwd"))
+    include("~")
+    return dict(paths=list(choices), recent=saved)
+
+
 class Bridge:
     def __init__(self):
         self.rows = {}
@@ -203,6 +269,8 @@ class Bridge:
                         name=w.get("label") or w["workspace_id"], active=w.get("focused", False),
                         count=w["tab_count"]) for w in spaces])
         ws = required(req, "workspace")
+        if op == "directories":
+            return directory_choices(req.get("recent", []))
         if op == "stats":
             period, project = req.get("period", 7), req.get("project", "")
             if type(period) is not int or period not in s.STATS_PERIODS or not isinstance(project, str):
@@ -227,11 +295,12 @@ class Bridge:
             label = required(req, "label", 64)
             if not label.isprintable():
                 raise Error("Invalid tab label.")
-            pane = h("tab", "create", "--workspace", ws, "--cwd", directory(req),
+            cwd = directory(req)
+            pane = h("tab", "create", "--workspace", ws, "--cwd", cwd,
                      "--label", label, "--no-focus")["root_pane"]
             if commands[kind]:
                 h("pane", "run", pane["pane_id"], commands[kind])
-            return target(pane)
+            return dict(target(pane), cwd=cwd)
         if op in ("read", "send", "key", "rename", "close", "split", "focus"):
             p = checked_pane(req)
             pid, tid = p["pane_id"], p["tab_id"]
