@@ -22,6 +22,7 @@ public class MainActivity extends Ui {
     Runnable reconnect;
     int restoreScroll=-1;
     SessionReader reader;
+    StatsPage stats;
     int screen;
     JSONArray spaces=new JSONArray(), tabs=new JSONArray(), rows=new JSONArray();
     JSONObject pane;
@@ -62,7 +63,7 @@ public class MainActivity extends Ui {
     public void onDestroy(){ disconnect();io.shutdownNow();super.onDestroy(); }
     public void onBackPressed(){
         if(current.equals("terminal")) { if(lastPage.equals("tree")) tree();else home(); }
-        else if(current.equals("tree"))home();
+        else if(current.equals("tree") || current.equals("stats"))home();
         else if(current.equals("login") && connection!=null)cancelLogin();
         else super.onBackPressed();
     }
@@ -76,7 +77,7 @@ public class MainActivity extends Ui {
         screen++;
         restoreScroll=-1;
         saveDraft();draftId=null;
-        composer=null;reader=null;sessionBadges.clear();
+        composer=null;reader=null;stats=null;sessionBadges.clear();
         hideKeyboard(); current=name; page.removeAllViews();
     }
     void cancelLogin(){
@@ -222,6 +223,7 @@ public class MainActivity extends Ui {
                 call(obj("op","tabs"),data->restorePane(saved,data.optJSONArray("tabs")));
                 break;
             case "tree": tree(position);break;
+            case "stats": showStats(position);break;
             default: home(position);
         }
     }
@@ -303,6 +305,9 @@ public class MainActivity extends Ui {
                     if(c!=connection)return;
                     if(background)polling=false;else busy=false;
                     if(token==screen){
+                        if(stats!=null && req.optString("op").equals("stats")){
+                            stats.unavailable(message(e));return;
+                        }
                         if(req.optString("op").equals("read")||current.equals("login"))home();
                         dialog("Request stopped").setMessage(message(e)).setPositiveButton("OK",null).show();
                     }
@@ -343,13 +348,23 @@ public class MainActivity extends Ui {
     }
     void nav(){
         LinearLayout nav=box(true);nav.setBackgroundColor(CARD);pad(nav,8,6);
-        boolean tree=current.equals("tree");
-        nav.addView(button("Tabs",tree?DIM:GREEN,tree?CARD:DARKGREEN,this::home),flex());
-        nav.addView(button("Sessions",tree?GREEN:DIM,tree?DARKGREEN:CARD,this::tree),flex());
-        nav.addView(button("Host",DIM,CARD,()->confirm(address,
+        String[] names={"Tabs","Sessions","Stats","Host"};
+        Runnable[] actions={this::home,this::tree,()->showStats(-1),()->confirm(address,
             "Disconnect and clear all saved drafts on this phone? Your Herdr tabs and agents will keep running.",
-            "Disconnect",this::signOut)),flex());
+            "Disconnect",this::signOut)};
+        int selected=current.equals("stats")?2:current.equals("tree")?1:0;
+        for(int i=0;i<names.length;i++){
+            TextView tab=button(names[i],i==selected?GREEN:DIM,i==selected?DARKGREEN:CARD,actions[i]);
+            tab.setSelected(i==selected);pad(tab,2,8);
+            nav.addView(tab,flex());
+        }
         page.addView(nav);
+    }
+    void showStats(int position){
+        if(busy)return;
+        clear("stats");restoreScroll=position;
+        stats=new StatsPage(this);
+        saveLocation();
     }
     void home(){home(-1);}
     void home(int position){

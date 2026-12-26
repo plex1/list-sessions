@@ -169,6 +169,20 @@ class MobileTests(SessionFixture):
         terminal, action, ref = json.loads(job.read_text())
         self.assertEqual((terminal, action, ref["child_agent"]), ("term_2", "branch", "codex"))
 
+    def test_stats_filters_reuse_index_until_refresh_without_touching_tabs(self):
+        with patch.object(s,"activity_index",return_value=([],[])) as scan:
+            report=self.ask("stats",period=30)
+            self.assertEqual(report["period"],30)
+            self.assertEqual(report["totals"]["messages"],0)
+            self.assertEqual(self.ask("stats",period=1,project="/gone")["project"],"")
+            scan.assert_called_once()
+            self.ask("stats",refresh=True)
+            self.assertEqual(scan.call_count,2)
+            for invalid in (True,-1,999,"7"):
+                with self.assertRaises(s.SessionError):
+                    self.ask("stats",period=invalid)
+        self.assertFalse(self.calls)
+
     def test_busy_handover_asks_in_mobile_terminal_before_starting(self):
         self.panes[0]["agent_status"] = "working"
         self.ask("tree", cwd=str(self.repo))

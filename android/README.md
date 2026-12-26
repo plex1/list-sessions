@@ -143,6 +143,24 @@ launches an agent. Check the pane before repeating an interrupted action.
   An existing idle parent can receive the review in its own tab.
   **Reparent…** previews the new destination and requires confirmation.
 
+### Activity dashboard
+
+Tap **Stats** in the bottom bar. Pick **Today**, **7 days**, **30 days**
+or **All time**. Tap **All projects** or a project in the ranking to drill
+down. **Refresh** checks for changes. The app remembers your last filters.
+
+Tap **Messages**, **Commits**, **Prompt time** or **Agent time** to change
+the bar chart and calendar. Tap a bar or calendar square to inspect its
+value. Scroll down to compare Claude and Codex, see peak concurrency and
+overlap, and find worktrees with unmerged commits. The hourly chart uses
+amber for Claude and blue for Codex.
+
+The computer calculates the report from local session logs and Git history.
+The phone receives aggregate activity, project paths and worktree names.
+Time figures are estimates. See [how the metrics work](../README.md#activity-dashboard).
+If Stats is unavailable after upgrading, update both computer executables
+from the same checkout and reconnect.
+
 ### Reading a session on a phone
 
 - Tap a web link to open it in your browser or another app that handles it.

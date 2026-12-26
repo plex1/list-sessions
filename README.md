@@ -52,6 +52,7 @@ list-sessions -r | --recap   # add a recap line: active span, idle time, last pr
 list-sessions -i | --interactive   # browse, fork, branch, split subtrees and merge
 list-sessions -ai            # browse all projects interactively (-a -i)
 list-sessions -i --no-herdr  # use the original same-terminal workflow inside Herdr
+list-sessions stats           # seven-day activity dashboard
 list-sessions track .         # install a local post-commit hook for this repository
 list-sessions commits NAME    # inspect commits for a linked session
 list-sessions --wait-for parent  # wake this Herdr agent when the parent is idle
@@ -65,6 +66,67 @@ count, title and launch directory. Short IDs use the first eight characters
 for Claude and the last eight for Codex, since nearby Codex sessions often
 share a prefix. Use `-f` for full IDs and `-r` for active span, idle time
 and the last prompt.
+
+### Activity dashboard
+
+Press **`S`** (Shift+S) in the list or tree, or tap **Stats** on
+[Android](android/README.md#activity-dashboard). The dashboard opens across
+all local projects, including closed sessions. It reads existing data without
+starting agents, changing Git history or running a background monitor.
+
+| Key | Action |
+| --- | --- |
+| `←` / `→` | Switch between today, 7 days, 30 days and all time. |
+| `p` | Pick a project with the arrow keys and Enter. Choose All projects to reset. |
+| `m` | Cycle the calendar through messages, commits, prompt time and agent time. |
+| `↑` / `↓`, `PgUp` / `PgDn` | Scroll through the agent comparison, Git activity, projects and daily totals. |
+| `r` | Refresh the report. |
+| `q` | Return to the picker. |
+
+For a weekly review, press `S`, select your project with `p`, then press
+`m` to see commit activity. Scroll to Git to find worktrees with unmerged
+changes. Use the tree to review those sessions before integrating them.
+
+```bash
+list-sessions stats --days 1
+list-sessions stats --days 30 --project .
+list-sessions stats --days all --json
+```
+
+**How to read the numbers**
+
+- **Messages** count user prompts. The parser skips tool results, known
+  setup messages and duplicate transcript streams. Copied prompts with the
+  same timestamp and text count once. Automated prompts can still appear.
+- **Prompt time** estimates activity by counting up to five minutes after
+  each prompt. Overlapping windows count once across sessions. This is a
+  proxy for interaction and cannot measure time spent reading or coding.
+- **Agent time** adds recorded turn durations and estimates missing spans
+  from consecutive events up to ten minutes apart. It can include waits.
+  **Parallelism** divides agent time by the elapsed time with at least one
+  active agent. Two agents running together for an hour give two agent
+  hours, one elapsed hour and 2× parallelism. Output token counts depend
+  on the logs available for each agent.
+- **Commits** count unique Git hashes by commit date. The breakdown
+  separates [tracked and confirmed commits](#track-commits-in-shared-checkouts),
+  first-parent commits from linked branches since their base, and inferred
+  reports checked against Git. Untracked historical work can be missing.
+  Added and deleted lines use Git's numeric diff totals, excluding binaries.
+- **Projects** use launch directories and group linked worktrees with
+  their repository. **Integrated now** checks current Git ancestry regardless
+  of the selected period. New worktrees record their creation and first
+  verified merge for the period counts and average time to first merge.
+  Earlier links without timestamps are excluded from these timing metrics.
+
+Dates use the computer's local clock. The selected period includes today
+so far and compares with the preceding calendar period. The calendar always
+shows 13 weeks, including the current week. The JSON `days` array includes
+that calendar. Use the `start` and `end` fields to select the report dates.
+
+The first scan can take a few seconds. A private cache in
+`~/.claude/list-sessions/activity-v1/` stores timestamps, counts, launch
+paths, identifiers, commit references and prompt fingerprints. It omits
+conversation text. Deleting this cache causes the next report to rebuild it.
 
 ### Interactive mode
 

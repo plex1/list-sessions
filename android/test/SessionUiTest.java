@@ -211,4 +211,44 @@ public class SessionUiTest {
         assertNull(ui.reconnect);
         assertFalse(ui.canReconnect(ui.address));
     }
+
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    @Test public void statsChartSelectionAndEmptyFiltersAtPhoneWidth(){
+        ui.showStats(-1);
+        StatsPage stats=ui.stats;
+        JSONArray days=new JSONArray();
+        java.time.LocalDate end=java.time.LocalDate.parse("2026-12-26");
+        for(int i=89;i>=0;i--)
+            days.put(ui.obj("date",end.minusDays(i).toString(),"messages",i==0?6:0));
+        stats.report=ui.obj("days",days,"start","2026-12-20","end",end.toString(),"totals",ui.obj("messages",6),
+            "previous",ui.obj(),"branches",new JSONArray(),"projects",new JSONArray(),
+            "hours",ui.obj("claude",new JSONArray(),"codex",new JSONArray()),
+            "agents",ui.obj("claude",ui.obj(),"codex",ui.obj()));
+        stats.draw();
+        LinearLayout cards=(LinearLayout)stats.body.getChildAt(1);
+        cards.getChildAt(2).performClick();
+        assertEquals(1,stats.metric);
+        for(int i=0;i<4;i++){
+            stats.period=i;
+            stats.draw();
+            ui.page.measure(View.MeasureSpec.makeMeasureSpec(ui.dp(320),View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(ui.dp(680),View.MeasureSpec.EXACTLY));
+            ui.page.layout(0,0,ui.dp(320),ui.dp(680));
+            assertEquals(ui.dp(320),ui.viewport.getWidth());
+        }
+        stats.metric=0;stats.period=1;
+        TextView focus=new TextView(ui);
+        StatsPage.Chart bars=stats.new Chart(days,false,focus);
+        assertEquals(7,bars.count);
+        bars.select(6);
+        assertTrue(focus.getText().toString().contains("Dec 26"));
+        assertTrue(focus.getText().toString().endsWith("6"));
+        StatsPage.Chart calendar=stats.new Chart(days,true,focus);
+        calendar.other=bars;
+        calendar.select(0);
+        assertEquals(-1,bars.selected);
+        assertEquals(90,calendar.count);
+        ui.onBackPressed();
+        assertEquals("tabs",ui.current);
+    }
 }

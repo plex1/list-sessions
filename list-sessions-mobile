@@ -191,6 +191,7 @@ class Bridge:
         self.rows = {}
         self.preview = None
         self.conversation = Conversation()
+        self.activity = None
 
     def request(self, req):
         if not isinstance(req, dict):
@@ -202,6 +203,15 @@ class Bridge:
                         name=w.get("label") or w["workspace_id"], active=w.get("focused", False),
                         count=w["tab_count"]) for w in spaces])
         ws = required(req, "workspace")
+        if op == "stats":
+            period, project = req.get("period", 7), req.get("project", "")
+            if type(period) is not int or period not in s.STATS_PERIODS or not isinstance(project, str):
+                raise Error("Invalid stats filter")
+            if self.activity is None or req.get("refresh"):
+                self.activity = s.activity_index()
+            if project and not any(r["project"] == project for r in self.activity[0]):
+                project = ""
+            return s.activity_stats(self.activity, period, project)
         if op == "tabs":
             tabs = h("tab", "list", "--workspace", ws)["tabs"]
             panes = h("pane", "list", "--workspace", ws)["panes"]

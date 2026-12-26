@@ -14,6 +14,7 @@ Usage:
     list-sessions -i | --interactive  # browse, fork, branch, split subtrees and merge
     list-sessions -ai            # browse all projects interactively (-a -i)
     list-sessions -i --no-herdr  # open the agent in this terminal and exit as usual
+    list-sessions stats [--days 1|7|30|all] [--project PATH] [--json]
     list-sessions children [--json]  # direct children of the calling agent
     list-sessions track [REPO]       # enable the local Git post-commit hook
     list-sessions commits NAME       # check tracked and inferred session commits
@@ -29,6 +30,7 @@ Usage:
     list-sessions -h | --help    # this help
 
 Interactive mode: ↑/↓ (or j/k) to move, PgUp/PgDn, g/G for top/bottom, q to quit.
+S opens Stats. Use ←/→ for the period, p for project, m for metric, q to return.
 t toggles the branch tree. In the tree, ← jumps to the parent and → to the first child.
 Press d in the tree to show or hide launch directories. The preview shows
 the default branch repository, Git state and any recorded merge destination.
@@ -60,6 +62,7 @@ Combine with --all to browse every project at once.
 The recap uses timestamps and your last prompt. Browsing runs no agents.
 """
 import errno
+import hashlib
 import json
 import os
 import re
@@ -72,9 +75,9 @@ import threading
 import time
 import unicodedata
 import uuid
-from collections import deque
+from collections import Counter, defaultdict, deque
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from functools import lru_cache, partial
 from pathlib import Path
 from typing import NamedTuple, Optional
@@ -1055,7 +1058,7 @@ def new_link(row, kind, name, prefix="", directory=None, *, choose_target=None, 
             raise SessionError("The session launch directory must be tracked.")
         launch = worktree / subdir
     child.update(cwd=str(launch), project=encode(launch))
-    link.update(repo=str(merge_repo),
+    link.update(repo=str(merge_repo), created_at=int(time.time()),
                 worktree=str(worktree), branch=branch, target=target,
                 head=head, prefix=prefix)
     return link
@@ -2233,6 +2236,7 @@ def reparent_plan(link, parent, tabs=None):
     updated.update(repo=repo, target=target)
     if (repo, target) != (link["repo"], link["target"]):
         updated.pop("last_merge", None)
+        updated.pop("first_merge_at", None)
         for key in ("create_base", "detached_source", "source_head", "attach_here"):
             updated.pop(key, None)
             if not destination and key in anchor:
@@ -2280,6 +2284,9 @@ def verify_merge(link, tip, *, expected=None):
             raise SessionError("The session parent changed during the merge.")
         if expected is not None and current != expected:
             raise SessionError("The session link changed during verification.")
+        if not current.get("last_merge") and current.get("created_at"):
+            current["first_merge_at"] = int(time.time())
+            link["first_merge_at"] = current["first_merge_at"]
         link["last_merge"] = tip
         save_link(dict(current, last_merge=tip))
 
@@ -2966,6 +2973,516 @@ def pick_parent(screen, row, rows, tabs, selected_attr, bar_attr):
                 notice = str(exc)
 
 
+# Stats use local calendar days. Keep the cache separate from transcripts and session links.
+STATS_PERIODS = (1, 7, 30, 0)
+STATS_METRICS = ("messages", "commits", "active", "work")
+
+
+def union_spans(spans):
+    merged = []
+    for a, b in sorted(spans):
+        if b <= a:
+            continue
+        if merged and a <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(b, merged[-1][1]))
+        else:
+            merged.append((a, b))
+    return merged
+
+
+def scan_activity(path, agent, sid, cwd):
+    """Reduce a transcript to timing, token counts and explicit commit references."""
+    prompts, fallback, spans, reports = [], [], [], []
+    usage, totals, seen = {}, [], set()
+    start = last = origin = 0
+    with path.open("rb") as stream:
+        for line in stream:
+            # Skip large API traces, reasoning, attachments and tool output before decoding.
+            head = line[:384]
+            if agent == "claude":
+                if line.startswith(b'{"type":"api-') or not any(k in head for k in (b'"user"', b'"assistant"', b'"system"')):
+                    continue
+            elif not any(k in head for k in (b'"session_meta"', b'"message"', b'"user_message"', b'"agent_message"',
+                                            b'"task_complete"', b'"token_count"', b'"token_usage_record"')):
+                continue
+            try:
+                o = json.loads(line)
+                if not isinstance(o, dict):
+                    continue
+                if not cwd and isinstance(o.get("cwd"), str) and os.path.isabs(o["cwd"]):
+                    cwd = o["cwd"]
+                if not isinstance(o.get("timestamp"), str):
+                    continue
+                stamp = o["timestamp"]
+                ts = int(_parse_ts(stamp).timestamp())
+                if ts <= 0 or ts > 32503680000:
+                    continue
+                kind, role, text, duration, output, ident = o.get("type"), "", "", 0, 0, None
+                if agent == "claude":
+                    if o.get("isSidechain") or o.get("sessionId", sid) != sid:
+                        continue
+                    if kind == "system" and o.get("subtype") == "turn_duration":
+                        duration = int(o.get("durationMs", 0))
+                    elif kind in ("assistant", "user"):
+                        role = kind
+                        if kind == "user" and (o.get("isMeta") or o.get("isCompactSummary") or "toolUseResult" in o):
+                            continue
+                        text = message_text(o)
+                        if kind == "assistant":
+                            message = o.get("message") or {}
+                            ident = message.get("id") or o.get("requestId")
+                            output = int((message.get("usage") or {}).get("output_tokens", 0))
+                    else:
+                        continue
+                else:
+                    data = o.get("payload") or {}
+                    what = data.get("type")
+                    if kind == "session_meta":
+                        origin = origin or ts
+                        continue
+                    if ts < origin:
+                        continue
+                    if kind == "response_item" and what == "message":
+                        role = data.get("role")
+                        if role not in ("user", "assistant"):
+                            continue
+                        parts = data.get("content", [])
+                        text = parts if isinstance(parts, str) else " ".join(
+                            x["text"] for x in parts if x.get("type") in ("input_text", "output_text"))
+                    elif kind == "event_msg" and what in ("user_message", "agent_message"):
+                        role = "user" if what == "user_message" else "assistant"
+                        text = data.get("message", "")
+                    elif kind == "event_msg" and what == "task_complete":
+                        duration = int(data.get("duration_ms") or 0)
+                        if not duration and data.get("started_at"):
+                            duration = 1000 * (ts - int(data["started_at"]))
+                    elif kind == "token_usage_record":
+                        ident = data.get("response_id")
+                        output = int(data["usage"]["output_tokens"])
+                    elif kind == "event_msg" and what == "token_count":
+                        totals.append((ts, int(data["info"]["total_token_usage"]["output_tokens"])))
+                        continue
+                    else:
+                        continue
+                if output:
+                    # A Claude response can be written in several content blocks.
+                    key = ident or len(usage)
+                    if key not in usage or usage[key][1] < output:
+                        usage[key] = (ts, output)
+                if 0 < duration <= 86400000:
+                    spans.append((max(origin, ts - max(1, round(duration / 1000))), ts))
+                    last = start = 0
+                    continue
+                if role == "user":
+                    text = text.strip()
+                    if not text or text.startswith(("<", "# AGENTS.md instructions", "Reply only 'Ready'",
+                                                     "You are the branch session ", "You are the fork session ",
+                                                     "You are the subtree session ", "Main session ")):
+                        continue
+                    entry = (ts, hashlib.sha256(text.encode()).hexdigest()[:20])
+                    if (kind, entry) in seen:
+                        continue
+                    seen.add((kind, entry))
+                    (fallback if kind == "event_msg" else prompts).append(entry)
+                    start = last = ts
+                elif role == "assistant" or output:
+                    if text:
+                        reports.extend(commit_reports(text, stamp))
+                    # Fallback for old logs that lack an explicit turn duration.
+                    if start and 0 < ts - last <= 600:
+                        spans.append((last, ts))
+                    last = ts
+            except (ValueError, TypeError, KeyError, AttributeError, OSError, OverflowError, RecursionError):
+                continue
+    if not usage:
+        previous = 0
+        for ts, total in totals:
+            if total > previous:
+                usage[len(usage)] = (ts, total - previous)
+            previous = total
+    return dict(cwd=cwd, prompts=prompts or fallback, spans=union_spans(spans),
+                tokens=list(usage.values()), reports=reports)
+
+
+def activity_row(path, agent, sid, cwd=None):
+    stat = path.stat()
+    version = [2, stat.st_ino, stat.st_size, stat.st_mtime_ns]
+    cache = state_dir() / "activity-v1" / (hashlib.sha256(os.fsencode(path)).hexdigest() + ".json")
+    try:
+        saved = json.loads(cache.read_bytes())
+        if (saved["version"] == version and isinstance(saved["row"], dict)
+                and saved["row"].get("id") == sid and saved["row"].get("agent") == agent):
+            return saved["row"]
+    except (OSError, ValueError, TypeError, KeyError):
+        pass
+    row = dict(scan_activity(path, agent, sid, cwd), agent=agent, id=sid)
+    try:
+        cache.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        save_job(cache, dict(version=version, row=row))
+    except OSError:
+        pass  # Read-only installations can still show stats.
+    return row
+
+
+@lru_cache(maxsize=4096)
+def activity_commit(repo, oid):
+    detail = git(repo, "show", "--no-ext-diff", "--no-textconv", "--format=%ct", "--numstat", oid, "--")
+    stamp, *files = detail.splitlines()
+    added = deleted = 0
+    for line in files:
+        fields = line.split("\t", 2)
+        if len(fields) == 3 and fields[0].isdigit() and fields[1].isdigit():
+            added += int(fields[0])
+            deleted += int(fields[1])
+    return int(stamp), added, deleted
+
+
+def activity_index():
+    links = load_links()
+    rows, branches, records = [], [], {}
+    worktrees = {link["worktree"]: link.get("detached_source") or link["repo"]
+                 for link in links.values() if link["kind"] in WORKTREE_KINDS}
+    def project_of(cwd):
+        seen = set()
+        while cwd in worktrees and cwd not in seen:
+            seen.add(cwd)
+            cwd = worktrees[cwd]
+        return cwd
+    files = [("claude", p.stem, None, p) for p in ROOT.glob("*/*.jsonl")]
+    files.extend(("codex", sid, cwd, p) for sid, cwd, p in codex_files())
+    for agent, sid, cwd, path in files:
+        try:
+            rows.append(activity_row(path, agent, sid, cwd))
+        except OSError:
+            continue
+    mark_commits(rows)
+    attributions = {"inferred": 0, "branch": 1, "confirmed": 2, "hook": 3}
+    for row in rows:
+        cwd = row.get("cwd") or "(unknown)"
+        link = links.get(row["id"])
+        if link and link["kind"] in WORKTREE_KINDS:
+            cwd = link.get("detached_source") or link["repo"]
+            state = (integration_status(link) or {}).get("state", "unknown")
+            branches.append(dict(name=link["name"], project=project_of(cwd), state=state,
+                                 created=link.get("created_at"), merged=link.get("first_merge_at")))
+            # Count commits on the child line, excluding code inherited from its base.
+            try:
+                base = link["base"]
+                if state in ("new","merged","original") and re.fullmatch("[0-9a-f]{40}|[0-9a-f]{64}", base):
+                    oids = git(link["repo"], "rev-list", "--first-parent", base+"..refs/heads/"+link["branch"], "--")
+                    for oid in oids.splitlines():
+                        row.setdefault("commits", []).append(dict(repo=link["repo"], commit=oid, source="branch"))
+            except (OSError, SessionError, ValueError):
+                pass
+        row["project"] = project_of(cwd)
+        for record in row.get("commits", []):
+            oid = record["commit"]
+            if oid in records and attributions[records[oid][1]["source"]] >= attributions[record["source"]]:
+                continue
+            records[oid] = row, record
+        row["changes"] = []
+    for oid, (row, rec) in records.items():
+        try:
+            row["changes"].append((*activity_commit(rec["repo"], oid), rec["source"]))
+        except (OSError, SessionError, ValueError):
+            pass
+    # Forks can copy old prompts even when the session identifier is rewritten.
+    seen = set()
+    copied = set()
+    for row in sorted(rows, key=lambda r: r["id"] in links):
+        prompts = []
+        for stamp, fingerprint in row["prompts"]:
+            key = (row["agent"], stamp, fingerprint)
+            if key not in seen:
+                seen.add(key)
+                prompts.append(stamp)
+        if len(prompts) < len(row["prompts"]):
+            for field in ("spans", "tokens"):
+                row[field] = [entry for entry in row[field] if (row["agent"], field, *entry) not in copied]
+        for field in ("spans", "tokens"):
+            copied.update((row["agent"], field, *entry) for entry in row[field])
+        row["prompts"] = prompts
+    return rows, branches
+
+
+def day_start(day):
+    return int(datetime.combine(day, datetime.min.time()).timestamp())
+
+
+def interval_stats(spans):
+    """Sweep simultaneous boundaries together so abutting turns never overlap."""
+    changes = Counter()
+    for start, end in spans:
+        changes[start] += 1
+        changes[end] -= 1
+    count = peak = wall = parallel = last = 0
+    for stamp, delta in sorted(changes.items()):
+        if count:
+            wall += stamp - last
+        if count >= 2:
+            parallel += stamp - last
+        count += delta
+        peak = max(peak, count)
+        last = stamp
+    return wall, parallel, peak
+
+
+def activity_stats(index, period=7, project="", now=None):
+    if period not in STATS_PERIODS or not isinstance(project, str):
+        raise SessionError("Choose 1, 7, 30 or all days and a project path.")
+    rows, branches = index
+    now = int(time.time() if now is None else now)
+    today = datetime.fromtimestamp(now).date()
+    projects = sorted({r["project"] for r in rows})
+    if project and project not in projects:
+        raise SessionError("Project not found. Use a launch directory shown in Stats.")
+    rows = [r for r in rows if not project or r["project"] == project]
+    oldest = min([now]+[s for r in rows for s in r["prompts"]]+
+                 [v[0] for r in rows for k in ("changes","spans","tokens") for v in r[k]])
+    first = today - timedelta(days=period-1) if period else datetime.fromtimestamp(oldest).date()
+    start = day_start(first)
+    prior = first - timedelta(days=period)
+    calendar = today-timedelta(days=84+today.weekday())
+    since = day_start(min(calendar, prior))
+    daily = defaultdict(Counter)
+    agents = {key: Counter() for key in AGENTS}
+    ranking = defaultdict(Counter)
+    hours = {key: [0]*24 for key in AGENTS}
+    totals = Counter(dict.fromkeys((*STATS_METRICS, "sessions", "days", "tokens", "added", "deleted",
+                                    "hook", "branch", "confirmed", "inferred"), 0))
+    previous = Counter()
+    active, spans = [], []
+    for r in rows:
+        agent = r["agent"]
+        session = Counter()
+        for ts in r["prompts"]:
+            if since-300 < ts <= now:
+                if ts >= since:
+                    daily[datetime.fromtimestamp(ts).date()]["messages"] += 1
+                if ts >= start:
+                    session["messages"] += 1
+                active.append((max(ts,since), min(ts+300, now)))
+        for ts, added, deleted, source in r["changes"]:
+            if since <= ts <= now:
+                daily[datetime.fromtimestamp(ts).date()]["commits"] += 1
+                if ts >= start:
+                    session.update(commits=1, added=added, deleted=deleted)
+                    session[source] += 1
+        for ts, tokens in r["tokens"]:
+            if start <= ts <= now:
+                session["tokens"] += tokens
+        for a, b in r["spans"]:
+            a, b = max(a, since), min(b, now)
+            if b <= a:
+                continue
+            if b > start:
+                spans.append((max(a,start),b))
+                session["work"] += b-max(a,start)
+            while a < b:
+                dt = datetime.fromtimestamp(a)
+                end = min(b, a+3600-dt.minute*60-dt.second)
+                daily[dt.date()]["work"] += end-a
+                if a >= start:
+                    hours[agent][dt.hour] += end-a
+                a = end
+        if session:
+            session["sessions"] = 1
+            totals.update(session)
+            agents[agent].update(session)
+            ranking[r["project"]].update(session)
+    for a, b in union_spans(active):
+        while a < b:
+            day = datetime.fromtimestamp(a).date()
+            end = min(b, day_start(day+timedelta(days=1)))
+            daily[day]["active"] += end-a
+            a = end
+    totals["wall"], totals["parallel"], totals["peak"] = interval_stats(spans)
+    totals["multiple"] = round(totals["work"]/totals["wall"], 2) if totals["wall"] else 0
+    days = []
+    day = min(calendar, first)
+    for d, counts in daily.items():
+        if prior <= d < first:
+            previous.update(counts)
+        if d >= first:
+            totals["active"] += counts["active"]
+            totals["days"] += int(bool(sum(counts.values())))
+    while day <= today:
+        days.append(dict(date=day.isoformat(), **{k: daily[day][k] for k in STATS_METRICS}))
+        day += timedelta(days=1)
+    branches = [b for b in branches if not project or b["project"] == project]
+    dated = [b for b in branches if isinstance(b.get("created"), int)]
+    totals["created"] = sum(start <= b["created"] <= now for b in dated)
+    durations = [b["merged"]-b["created"] for b in dated if isinstance(b.get("merged"),int)
+                 and start <= b["merged"] <= now and b["merged"] >= b["created"]]
+    totals["merged"] = len(durations)
+    if durations:
+        totals["merge_time"] = round(sum(durations)/len(durations))
+    ranked = sorted(projects, key=lambda p: (-ranking[p]["messages"],-ranking[p]["work"],p))
+    return dict(period=period, start=first.isoformat(), end=today.isoformat(), project=project,
+                totals=totals, previous=previous, agents=agents, hours=hours, days=days,
+                projects=[dict(path=p, **ranking[p]) for p in ranked],
+                branches=branches)
+
+
+
+def stat_value(metric, value):
+    if metric in ("active", "work"):
+        hours, minutes = divmod(round(value/60), 60)
+        return f"{hours}h {minutes:02d}m" if hours else f"{minutes}m"
+    return f"{value:,}"
+
+
+def activity_lines(report, metric="messages", width=86):
+    labels = dict(messages="Messages", commits="Commits", active="Prompt time ~", work="Agent time ~")
+    totals, previous = report["totals"], report["previous"]
+    yield f"  {report['start']}  →  {report['end']}   ·   {report['project'] or 'All projects'}"
+    yield ""
+    period_days = [d for d in report["days"] if d["date"] >= report["start"]]
+    for key, label in labels.items():
+        count = totals[key]
+        sample = [d[key] for d in period_days]
+        if len(sample) > 30:
+            step = (len(sample)+29)//30
+            sample = [sum(sample[i:i+step]) for i in range(0, len(sample), step)]
+        peak = max(sample) or 1
+        spark = "".join("▁▂▃▄▅▆▇█"[round(7*n/peak)] if n else "·" for n in sample)
+        change = f"{(count/previous[key]-1):+.0%}" if previous[key] else ""
+        marker = "▸" if metric == key else " "
+        yield f"{marker} {label:14s}{stat_value(key,count):>11s}  {change:>6s}   {spark}"
+    yield f"  {totals['sessions']} sessions  ·  {totals['days']} active days  ·  {totals['tokens']:,} output tokens"
+    yield ""
+    header = f"  ◆  {labels[metric].upper()}   /   13 WEEKS"
+    yield header.ljust(37)+"LAST 7 DAYS" if width >= 61 else header
+    recent = report["days"][-(84+datetime.fromisoformat(report["end"]).weekday()+1):]
+    peak = max(day[metric] for day in recent) or 1
+    for offset, weekday in enumerate(("Mo", "Tu", "We", "Th", "Fr", "Sa", "Su")):
+        cells = [" ░▒▓█"[1+round(3*(day[metric]/peak)**.5)] if day[metric] else "·"
+                 for day in recent[offset::7]]
+        line = "  "+weekday+"  "+" ".join(cells)
+        if width >= 61:
+            day = recent[offset::7][-1]
+            line = line.ljust(34)+" │ "+day["date"]+f"  {stat_value(metric,day[metric]):>10s}"
+        yield line
+    yield ""
+    yield "  ◆  AGENTS     Messages   Commits    Time ~      Output tokens"
+    for agent, data in report["agents"].items():
+        yield (f"  {AGENTS[agent]:8s}  {data['messages']:10,}  {data['commits']:8,}   "
+               f"{stat_value('work',data['work']):>9}  {data['tokens']:17,}")
+    yield f"  {totals['multiple']:.2f}× parallelism  ·  {totals['peak']} peak  ·  {stat_value('work',totals['parallel'])} overlapping"
+    yield f"  Elapsed with an agent active  {stat_value('work',totals['wall'])}"
+    yield ""
+    yield f"  ◆  GIT     +{totals['added']:,}  −{totals['deleted']:,} lines"
+    yield (f"  {totals['hook']+totals['confirmed']} tracked  ·  {totals['branch']} branch history"
+           f"  ·  {totals['inferred']} inferred")
+    branches = report["branches"]
+    merged = sum(b["state"] in ("merged", "original") for b in branches)
+    if branches:
+        yield f"  Now integrated  {merged}/{len(branches)} worktrees"
+    if totals["created"] or totals["merged"]:
+        yield f"  Dated records   {totals['created']} created  ·  {totals['merged']} first merges"
+    if totals["merged"]:
+        yield f"  Average to first verified merge  {stat_value('work', totals['merge_time'])}"
+    for b in branches:
+        if b["state"] == "new":
+            yield f"  + Unmerged commits   {b['name']}"
+    yield ""
+    yield "  ◆  PROJECTS     Messages / commits / agent time"
+    for item in report["projects"]:
+        if item.get("sessions"):
+            yield (f"  {item.get('messages',0):5}   {item.get('commits',0):4}   "
+                   f"{stat_value('work',item.get('work',0)):>10}   {_short_cwd(item['path'])}")
+    yield ""
+    yield "  ◆  DAILY    Messages   Commits   Prompt ~     Agent ~"
+    for d in reversed(period_days):
+        yield (f"  {d['date']} {d['messages']:9} {d['commits']:9}  "
+               f"{stat_value('active',d['active']):>9}   {stat_value('work',d['work']):>9}")
+    yield ""
+    yield "  Prompt time counts up to 5 minutes after each message, without overlap."
+    yield "  Agent time sums recorded or estimated turns. Dates use the computer's clock."
+    yield "  Changes compare the previous period. Git totals cover attributable commits."
+
+
+def activity_command(args):
+    import argparse
+    parser = argparse.ArgumentParser(prog="list-sessions stats")
+    parser.add_argument("--days", choices=("1","7","30","all"), default="7")
+    parser.add_argument("--project", help="filter by launch path or linked worktree repository")
+    parser.add_argument("--json", action="store_true")
+    opts = parser.parse_args(args)
+    project = str(Path(opts.project).expanduser().resolve()) if opts.project else ""
+    report = activity_stats(activity_index(), 0 if opts.days=="all" else int(opts.days), project)
+    if opts.json:
+        print(json.dumps(report))
+    else:
+        print("  SESSIONS   /   ACTIVITY")
+        for line in activity_lines(report):
+            print("".join(c if c.isprintable() else " " for c in line))
+
+
+def stats_picker(screen, bar, accent, selected):
+    import curses
+    period, project, metric, top = 1, "", 0, 0
+    index = None
+    choosing = False
+    cursor = 0
+    while True:
+        h, w = screen.getmaxyx()
+        if h < 6 or w < 35:
+            return
+        screen.erase()
+        if index is None:
+            screen.addstr(0, 0, fit_text(" Reading local session activity…", w-1, pad=True), bar)
+            screen.refresh()
+            index = activity_index()
+            if project and not any(row["project"] == project for row in index[0]):
+                project = ""
+        report = activity_stats(index, STATS_PERIODS[period], project)
+        if choosing:
+            choices = [""]+sorted(p["path"] for p in report["projects"])
+            first = max(0, cursor-h+3)
+            lines = [p or "All projects" for p in choices]
+            title = " Choose a project"
+            help_text = " ↑↓ move  Enter choose  q cancel"
+        else:
+            lines = list(activity_lines(report, STATS_METRICS[metric], w))
+            first = top = min(top, max(0,len(lines)-h+2))
+            title = " Stats   ·   "+"   ".join("["+label+"]" if i==period else label
+                                               for i,label in enumerate(("Today","7d","30d","All")))
+            help_text = " q back  ←→ period  m metric  p project  ↑↓ scroll  r refresh"
+        screen.addstr(0, 0, fit_text(title, w-1, pad=True), bar)
+        for pos in range(first,min(len(lines),first+h-2)):
+            line = lines[pos]
+            style = selected if choosing and pos==cursor else (
+                accent if line.startswith(("  ◆","▸")) else curses.A_NORMAL)
+            screen.addstr(1+pos-first, 0, fit_text(line,w-1,pad=True,tail=choosing),style)
+        screen.addstr(h-1,0,fit_text(help_text,w-1,pad=True),bar)
+        screen.refresh()
+        while (key:=screen.getch()) == -1:
+            pass
+        if choosing:
+            if key in (ord("q"),27):
+                choosing = False
+            elif key in (10,13,curses.KEY_ENTER):
+                project, choosing, top = choices[cursor], False, 0
+            elif key in (curses.KEY_DOWN,ord("j"),curses.KEY_UP,ord("k")):
+                cursor = (cursor+(1 if key in (curses.KEY_DOWN,ord("j")) else -1)) % len(choices)
+        elif key in (ord("q"),27,ord("S")):
+            return
+        elif key in (curses.KEY_RIGHT,curses.KEY_LEFT):
+            period, top = (period+(1 if key==curses.KEY_RIGHT else -1))%4, 0
+        elif key == ord("m"):
+            metric, top = (metric+1)%len(STATS_METRICS), 0
+        elif key == ord("p"):
+            choosing, cursor = True, 0
+        elif key == ord("r"):
+            index = None
+        elif key in (curses.KEY_DOWN,ord("j"),curses.KEY_NPAGE):
+            top += h-2 if key==curses.KEY_NPAGE else 1
+        elif key in (curses.KEY_UP,ord("k"),curses.KEY_PPAGE):
+            top = max(0,top-(h-2 if key==curses.KEY_PPAGE else 1))
+
+
+
 def run_interactive(local_rows, load_ancestors=None, *, tabs=None, reload_rows=None):
     """Curses browser: arrow through sessions; preview recent prompts below.
 
@@ -3080,6 +3597,7 @@ def run_interactive(local_rows, load_ancestors=None, *, tabs=None, reload_rows=N
                       if tree else f" t tree · {scope}↑↓ move · q quit · Enter resume · PgUp/PgDn · g/G top/end ")
             if reload_rows:
                 header = (" Herdr ·" if tabs else "") + " r refresh ·" + header
+            header = " S Stats ·" + header
             if notice:
                 header = " " + notice
             stdscr.addstr(0, 0, fit_text(header, W - 1, pad=True), bar_attr)
@@ -3093,6 +3611,8 @@ def run_interactive(local_rows, load_ancestors=None, *, tabs=None, reload_rows=N
                 k = stdscr.getch()
                 if k in (ord("q"), 27):
                     return None
+                if k == ord("S"):
+                    stats_picker(stdscr, bar_attr, merged_attr, sel_attr)
                 if k == ord("r") and reload_rows:
                     refresh_at = 0
                 if k == ord("u") and load_ancestors:
@@ -3198,6 +3718,12 @@ def run_interactive(local_rows, load_ancestors=None, *, tabs=None, reload_rows=N
             notice = ""
             if k in (ord("q"), 27):
                 return None
+            elif k == ord("S"):
+                try:
+                    stats_picker(stdscr, bar_attr, merged_attr, sel_attr)
+                except (SessionError, OSError) as exc:
+                    notice = str(exc)
+                continue
             elif k == ord("r") and reload_rows:
                 refresh_at = 0
                 continue
@@ -3290,10 +3816,12 @@ def expand_short_options(argv):
 
 
 def main(argv) -> int:
-    if argv and argv[0] in ("track", "commits", "--record-commit", "children", "merge", "--wait-for",
+    if argv and argv[0] in ("stats", "track", "commits", "--record-commit", "children", "merge", "--wait-for",
                             "--wait-status", "--cancel-wait", "--watch-idle", "--herdr-job"):
         try:
-            if argv == ["--record-commit"]:
+            if argv[0] == "stats":
+                activity_command(argv[1:])
+            elif argv == ["--record-commit"]:
                 record_commit()
             elif argv[0] == "track":
                 if len(argv) > 2:
