@@ -82,10 +82,11 @@ on a network or use Funnel for it.
    ssh-keygen -lf /etc/ssh/ssh_host_rsa_key.pub
    ```
 
-After installing 0.1.5, connect once with **Password** blank to enable
+On first use, connect once with **Password** blank to enable
 automatic reconnect with your device key. When you reopen the app or the
 SSH connection drops, Sessions tries to reconnect to the pinned host.
-Choose **Host → Disconnect** to stay disconnected until you connect manually.
+Choose **Host → Disconnect** to clear saved drafts on the phone and stay
+disconnected until you connect manually.
 Password logins still require the password each time a new connection opens.
 The app does not save passwords. A changed host key stops the connection.
 Verify the change independently before using **Forget saved host key**.
@@ -104,11 +105,17 @@ launches an agent. Check the pane before repeating an interrupted action.
 - **Tabs** lists open tabs and their panes, including shells. Tap the workspace
   name at the top to change workspaces. **New** opens a Claude, Codex, shell
   or interactive picker tab in a directory you choose.
-- Tap a pane to read it. **Switch** moves between panes and preserves
-  drafts while connected. Selecting a pane on the phone leaves desktop focus
+- Tap a pane to read it. **Switch** moves between panes. Selecting a pane
+  on the phone leaves desktop focus
   alone. Use **••• → Show on desktop** to focus the tab there. The menu also
   renames a tab, splits a pane or closes it after
   confirmation. Closing a pane ends that terminal on the computer too.
+- Unsent text in **Message or input** survives app switches and reconnects.
+  Sessions encrypts drafts on the phone with an Android Keystore key and
+  restores each draft only for the same host, workspace, pane and session.
+  If the key is unavailable, new drafts stay in memory only. A successful
+  **Send** or **Paste** clears the submitted text and keeps newer edits.
+  The app never submits a draft automatically.
 - **Send** submits a prompt to an idle agent or runs a line in a terminal.
   **Paste** enters text without adding Enter. Use the scrollable key bar for
   approvals, blank answers, navigation and interrupts. Read the prompt first.
@@ -138,6 +145,9 @@ launches an agent. Check the pane before repeating an interrupted action.
 
 ### Reading a session on a phone
 
+- Tap a web link to open it in your browser or another app that handles it.
+  Chat supports Markdown links, including links in tables. Visible HTTP,
+  HTTPS and `www.` addresses also work in Live and History.
 - **Chat** opens by default when Herdr identifies a Claude or Codex session
   and its saved conversation is available. Prompts and replies wrap to the
   phone width. Markdown tables have aligned columns and wrapped cells.

@@ -70,7 +70,7 @@ final class TerminalText {
         if(bold||italic)out.setSpan(new StyleSpan((bold?1:0)|(italic?2:0)),start,end,flags);
         if(underline)out.setSpan(new UnderlineSpan(),start,end,flags);
     }
-    static CharSequence render(String text) {
+    static SpannableStringBuilder render(String text) {
         TerminalText paint=new TerminalText();
         Matcher m=ESC.matcher(text);
         SpannableStringBuilder out=new SpannableStringBuilder();

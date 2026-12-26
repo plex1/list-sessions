@@ -2,6 +2,11 @@ package dev.plex1.sessions;
 
 import android.view.*;
 import android.widget.*;
+import android.content.*;
+import android.text.*;
+import android.text.style.URLSpan;
+import javax.crypto.KeyGenerator;
+import javax.crypto.SecretKey;
 import org.json.*;
 import org.junit.*;
 import org.junit.runner.RunWith;
@@ -21,6 +26,97 @@ public class SessionUiTest {
         pane=ui.obj("id","p1","workspace","w1","terminal","term1","agent","codex","session","abc");
     }
     @After public void close(){ui.io.shutdownNow();}
+
+    private URLSpan[] links(TextView view){
+        Spanned text=(Spanned)view.getText();
+        return text.getSpans(0,text.length(),URLSpan.class);
+    }
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    @Test public void tapMarkdownLabelOpensWebAddress(){
+        LinearLayout box=ui.box(false);
+        String url="https://example.org/wiki/Test_(page)?a=1&b=2#section";
+        RichText.message(ui,box,"**[Read this]("+url+")**");
+        TextView view=(TextView)box.getChildAt(0);
+        assertEquals(1,links(view).length);
+        assertEquals(url,links(view)[0].getURL());
+        assertTrue(view.isTextSelectable());
+        view.measure(View.MeasureSpec.makeMeasureSpec(320,View.MeasureSpec.EXACTLY),
+                     View.MeasureSpec.makeMeasureSpec(0,View.MeasureSpec.UNSPECIFIED));
+        view.layout(0,0,320,view.getMeasuredHeight());
+        for(int action:new int[]{MotionEvent.ACTION_DOWN,MotionEvent.ACTION_UP}){
+            MotionEvent touch=MotionEvent.obtain(0,10,action,5,6,0);
+            view.onTouchEvent(touch);
+            touch.recycle();
+        }
+        Intent opened=Shadows.shadowOf(ui).getNextStartedActivity();
+        assertNotNull(opened);
+        assertEquals(Intent.ACTION_VIEW,opened.getAction());
+        assertEquals(url,opened.getDataString());
+    }
+    @Test public void linksInTablesAndTerminalPreserveVisibleText(){
+        LinearLayout box=ui.box(false);
+        RichText.message(ui,box,"Name | Site\n---|---\nDemo | [Visit](https://example.org/docs)");
+        LinearLayout panel=(LinearLayout)box.getChildAt(1);
+        TableLayout grid=(TableLayout)((HorizontalScrollView)panel.getChildAt(1)).getChildAt(0);
+        TextView cell=(TextView)((TableRow)grid.getChildAt(1)).getChildAt(1);
+        assertEquals("https://example.org/docs",links(cell)[0].getURL());
+        TextView raw=new TextView(ui);
+        RichText.show(raw,TerminalText.render("See (http://aime04:8123/\033[31mtest\033[0m)."));
+        assertEquals("See (http://aime04:8123/test).",raw.getText().toString());
+        assertEquals("http://aime04:8123/test",links(raw)[0].getURL());
+        box.removeAllViews();
+        RichText.message(ui,box,"[run](intent://example.org) [read](file:///local) https://example.org/test. www.example.org");
+        URLSpan[] found=links((TextView)box.getChildAt(0));
+        assertEquals(2,found.length);
+        assertEquals("https://example.org/test",found[0].getURL());
+        assertEquals("https://www.example.org",found[1].getURL());
+    }
+    @Test public void draftsSurviveAppSwitchRecreationAndReconnect() throws Exception {
+        SharedPreferences storage=ui.getSharedPreferences("drafts",Context.MODE_PRIVATE);
+        SecretKey key=KeyGenerator.getInstance("AES").generateKey();
+        ui.drafts=new DraftStore(storage,key);
+        ui.terminal(pane,"before");
+        String text="unfinished message\nwith another line";
+        ui.composer.setText(text);
+        ui.onPause();
+        assertEquals(1,storage.getAll().size());
+        assertFalse(storage.getAll().toString().contains("unfinished message"));
+        ui.connectionLost("offline");
+        ui.cancelLogin();
+        ui.terminal(pane,"after reconnect");
+        assertEquals(text,ui.composer.getText().toString());
+        MainActivity reopened=Robolectric.buildActivity(MainActivity.class).create().get();
+        reopened.drafts=new DraftStore(storage,key);
+        reopened.address=ui.address;
+        reopened.workspace=ui.workspace;
+        reopened.terminal(pane,"after restart");
+        assertEquals(text,reopened.composer.getText().toString());
+        reopened.acknowledgeDraft(reopened.draftId,text);
+        assertEquals("",reopened.composer.getText().toString());
+        assertTrue(storage.getAll().isEmpty());
+        reopened.io.shutdownNow();
+    }
+    @Test public void draftsFollowTheOccupantAndKeepEditsDuringSend() throws Exception {
+        ui.drafts=new DraftStore(ui.getSharedPreferences("drafts",Context.MODE_PRIVATE),
+            KeyGenerator.getInstance("AES").generateKey());
+        ui.terminal(pane,"original");
+        ui.composer.setText("first draft");
+        String id=ui.draftId;
+        JSONObject replacement=new JSONObject(pane.toString()).put("session","someone-else");
+        ui.bindDraft(replacement);
+        assertEquals("",ui.composer.getText().toString());
+        ui.bindDraft(pane);
+        assertEquals("first draft",ui.composer.getText().toString());
+        ui.composer.setText("newer text");
+        ui.acknowledgeDraft(id,"first draft");
+        assertEquals("newer text",ui.composer.getText().toString());
+        ui.home();
+        ui.address="different@host";
+        ui.terminal(pane,"other host");
+        assertEquals("",ui.composer.getText().toString());
+        ui.signOut();
+        assertEquals("",ui.drafts.load(id));
+    }
 
     @GraphicsMode(GraphicsMode.Mode.NATIVE)
     @Test public void formattedTableWrapsAndKeepsAlignedColumns(){

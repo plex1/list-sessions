@@ -134,7 +134,7 @@ final class SessionReader {
             String text=result.optString("text");
             if(text.equals(raw) && !changed)return;
             raw=text;
-            grid.setText(TerminalText.render(raw));
+            RichText.show(grid,TerminalText.render(raw));
         }
         if(restoreY>=0 && !(requested.equals("auto") && !chat)){
             int y=restoreY;

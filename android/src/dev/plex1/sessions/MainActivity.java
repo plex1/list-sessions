@@ -29,7 +29,9 @@ public class MainActivity extends Ui {
     LinearLayout list;
     TextView state, caption, terminalTitle;
     EditText composer;
-    final Map<String,String> drafts=new HashMap<>();
+    DraftStore drafts;
+    String draftId;
+    boolean draftChanged, draftWarning;
     final Runnable tick=new Runnable() {
         public void run() {
             if(active && !busy && !polling && connection!=null) {
@@ -44,6 +46,7 @@ public class MainActivity extends Ui {
     public void onCreate(Bundle state) {
         super.onCreate(state);
         prefs=getSharedPreferences("settings",MODE_PRIVATE);
+        drafts=new DraftStore(getSharedPreferences("drafts",MODE_PRIVATE),null);
         login("",true);
     }
     public void onResume(){
@@ -52,6 +55,7 @@ public class MainActivity extends Ui {
         handler.post(tick);
     }
     public void onPause(){
+        saveDraft();
         saveLocation();
         active=false;handler.removeCallbacks(tick);super.onPause();
     }
@@ -59,7 +63,7 @@ public class MainActivity extends Ui {
     public void onBackPressed(){
         if(current.equals("terminal")) { if(lastPage.equals("tree")) tree();else home(); }
         else if(current.equals("tree"))home();
-        else if(current.equals("login") && connection!=null)signOut();
+        else if(current.equals("login") && connection!=null)cancelLogin();
         else super.onBackPressed();
     }
     void disconnect(){
@@ -71,19 +75,23 @@ public class MainActivity extends Ui {
     void clear(String name) {
         screen++;
         restoreScroll=-1;
-        if(composer!=null && pane!=null)drafts.put(pane.optString("terminal"),composer.getText().toString());
+        saveDraft();draftId=null;
         composer=null;reader=null;sessionBadges.clear();
         hideKeyboard(); current=name; page.removeAllViews();
     }
-    void signOut(){
+    void cancelLogin(){
         prefs.edit().remove("autoAddress").apply();
         recovering=false;
         login("",false);
     }
+    void signOut(){
+        cancelLogin();
+        drafts.clear();
+    }
     void login(String error,boolean auto){
         reconnect=null;
         disconnect();clear("login");
-        rows=new JSONArray();tabs=new JSONArray();drafts.clear();pane=null;list=null;viewport=null;
+        rows=new JSONArray();tabs=new JSONArray();pane=null;list=null;viewport=null;
         LinearLayout form=box(false);pad(form,24,24);page.addView(scroll(form),size(-1,-1));
         gap(form,22);
         LinearLayout brand=box(true);
@@ -104,7 +112,7 @@ public class MainActivity extends Ui {
         TextView connect=button("Connect  →",BG,GREEN,()->{});
         form.addView(connect);
         click(connect,()->{
-            if(connection!=null){signOut();return;}
+            if(connection!=null){cancelLogin();return;}
             reconnect=null;
             address=value(host);
             int at=address.indexOf('@');
@@ -184,7 +192,7 @@ public class MainActivity extends Ui {
         return !host.isEmpty() && host.equals(prefs.getString("autoAddress",""))
             && !prefs.getString("key/"+host,"").isEmpty();
     }
-    // Save navigation only. Never persist the screen contents, drafts or requests.
+    // Navigation preferences contain no draft text, screen contents or requests.
     void saveLocation(){
         if(current.equals("login") || workspace.isEmpty())return;
         JSONObject location=obj("workspace",workspace,"page",current,"back",lastPage,
@@ -266,6 +274,9 @@ public class MainActivity extends Ui {
         if(!busy && !polling)exchange(req,done,true);
     }
     void exchange(JSONObject req, Consumer<JSONObject> done,boolean background) {
+        exchange(req,done,background,null);
+    }
+    void exchange(JSONObject req, Consumer<JSONObject> done,boolean background,Runnable acknowledged) {
         if(busy){toast("Waiting for the server. Try again shortly.");return;}
         Connection c=connection;if(c==null)return;
         if(background)polling=true;else busy=true;
@@ -284,6 +295,7 @@ public class MainActivity extends Ui {
                     if(c!=connection)return;
                     recovering=false;
                     if(background)polling=false;else busy=false;
+                    if(acknowledged!=null)acknowledged.run();
                     if(token==screen)done.accept(result);
                 });
             } catch(Connection.RemoteError e){
@@ -334,7 +346,9 @@ public class MainActivity extends Ui {
         boolean tree=current.equals("tree");
         nav.addView(button("Tabs",tree?DIM:GREEN,tree?CARD:DARKGREEN,this::home),flex());
         nav.addView(button("Sessions",tree?GREEN:DIM,tree?DARKGREEN:CARD,this::tree),flex());
-        nav.addView(button("Host",DIM,CARD,()->confirm(address,"Disconnect this phone? Your Herdr tabs and agents will keep running.","Disconnect",this::signOut)),flex());
+        nav.addView(button("Host",DIM,CARD,()->confirm(address,
+            "Disconnect and clear all saved drafts on this phone? Your Herdr tabs and agents will keep running.",
+            "Disconnect",this::signOut)),flex());
         page.addView(nav);
     }
     void home(){home(-1);}
@@ -393,6 +407,32 @@ public class MainActivity extends Ui {
         });
     }
     String terminalName;
+    void saveDraft(){
+        if(composer==null || draftId==null || !draftChanged)return;
+        if(!drafts.save(draftId,composer.getText().toString()) && !draftWarning){
+            draftWarning=true;
+            toast("Device key unavailable. Drafts will stay in memory only.");
+        }
+        draftChanged=false;
+    }
+    void bindDraft(JSONObject target){
+        String next=new JSONArray(Arrays.asList(address,prefs.getString("key/"+address,""),workspace,
+            target.optString("terminal"),target.optString("id",target.optString("pane")),
+            target.optString("agent"),target.optString("session"))).toString();
+        if(next.equals(draftId))return;
+        saveDraft();
+        draftId=next;
+        composer.setText(drafts.load(next));
+        composer.setSelection(composer.length());
+        draftChanged=false;
+    }
+    void acknowledgeDraft(String id,String text){
+        // A reply can arrive after navigation, or after more text was typed.
+        if(id.equals(draftId) && composer.getText().toString().equals(text)){
+            composer.setText("");
+            saveDraft();
+        }else if(text.equals(drafts.load(id)))drafts.save(id,"");
+    }
     void terminal(JSONObject target,String title) {
         terminal(target,title,null);
     }
@@ -424,10 +464,14 @@ public class MainActivity extends Ui {
         hs.addView(strip);reader=new SessionReader(this,hs);
         if(saved!=null)reader.restore(saved.optString("view","auto"),saved.optInt("scroll",-1));
         LinearLayout compose=box(true);pad(compose,8,7);
-        composer=field("Message or input",drafts.getOrDefault(pane.optString("terminal"),""));
+        composer=field("Message or input","");
         composer.setSingleLine(false);composer.setMaxLines(5);composer.setHorizontallyScrolling(false);
         composer.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_FLAG_MULTI_LINE|InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
-        pad(composer,12,11);composer.setSelection(composer.length());
+        pad(composer,12,11);
+        // A newly launched tab initially has only a terminal ID. Wait for its occupant.
+        composer.setEnabled(pane.has("id"));
+        if(pane.has("id"))bindDraft(pane);
+        observe(composer,text->draftChanged=true);
         compose.addView(composer,flex());gap(compose,6);
         compose.addView(button("Paste",DIM,CARD,()->send(true)));gap(compose,5);
         compose.addView(button("Send",BG,GREEN,()->send(false)));page.addView(compose);
@@ -447,6 +491,7 @@ public class MainActivity extends Ui {
         poll(terminalRequest("read","view",mode,"version",reader.version,"history",mode.equals("history")),r->{
             if(!mode.equals(reader.requested)){read();return;}
             pane=r.optJSONObject("pane");
+            bindDraft(pane);composer.setEnabled(true);
             if(!r.optString("name").isEmpty()){
                 terminalName=r.optString("name");terminalTitle.setText(terminalName);
             }
@@ -468,13 +513,12 @@ public class MainActivity extends Ui {
     }
     void send(boolean paste){
         if(!pane.has("id")||value(composer).isEmpty())return;
-        String text=composer.getText().toString();
+        String text=composer.getText().toString(),id=draftId;
         JSONObject q=terminalRequest("send","text",text,"paste",paste);
-        call(q,r->{
-            if(composer.getText().toString().equals(text))composer.setText("");
+        exchange(q,r->{
             if(paste)reader.select("live");
             afterInput();
-        });
+        },false,()->acknowledgeDraft(id,text));
     }
     void switchTab(){
         call(obj("op","tabs"),data->{

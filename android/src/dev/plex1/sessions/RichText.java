@@ -1,7 +1,9 @@
 package dev.plex1.sessions;
 
 import android.graphics.Typeface;
+import android.net.Uri;
 import android.text.*;
+import android.text.method.LinkMovementMethod;
 import android.text.style.*;
 import android.view.*;
 import android.widget.*;
@@ -10,13 +12,41 @@ import static dev.plex1.sessions.Ui.*;
 
 /** Selectable native text. Never evaluate session output as HTML or terminal commands. */
 final class RichText {
-    private static final Pattern INLINE=Pattern.compile("`([^`\\n]+)`|\\*\\*([^*\\n]+)\\*\\*|\\[([^\\]\\n]+)\\]\\(([^)\\n]+)\\)");
+    private static final Pattern INLINE=Pattern.compile("`([^`\\n]+)`|\\*\\*([^*\\n]+)\\*\\*|\\[([^\\]\\n]+)\\]\\(((?:[^()\\n]++|\\([^()\\n]*\\))++)\\)");
+    private static final Pattern WEB=Pattern.compile("(?i)\\b(?:https?://|www\\.)[^\\s<>\\\"`]+");
     private static final Pattern HEADING=Pattern.compile("^(#{1,4})\\s+(.+)$");
     private static final Pattern BULLET=Pattern.compile("^(\\s*)([-*+]|\\d+[.)])\\s+(.+)$");
     private static final int FLAGS=Spanned.SPAN_EXCLUSIVE_EXCLUSIVE;
 
     private static void span(SpannableStringBuilder out, Object style, int start) {
         if(start<out.length()) out.setSpan(style,start,out.length(),FLAGS);
+    }
+    private static void link(SpannableStringBuilder text,int start,int end,String address){
+        if(!WEB.matcher(address).matches())return;
+        if(address.regionMatches(true,0,"www.",0,4))address="https://"+address;
+        Uri uri=Uri.parse(address);
+        if(TextUtils.isEmpty(uri.getHost()) || uri.getUserInfo()!=null || address.contains("\\"))return;
+        text.setSpan(new URLSpan(uri.normalizeScheme().toString()),start,end,FLAGS);
+    }
+    static void show(TextView view,SpannableStringBuilder text){
+        // Match after removing terminal escape sequences so styles can change within a URL.
+        Matcher urls=WEB.matcher(text);
+        while(urls.find()){
+            int start=urls.start(),end=urls.end();
+            if(text.getSpans(start,end,URLSpan.class).length!=0)continue;
+            int balance=0;
+            for(int i=start;i<end;i++){
+                char ch=text.charAt(i);
+                if(ch=='(')balance++;
+                if(ch==')' && --balance<0){end=i;break;}
+            }
+            while(end>start && ".,;:!?]}".indexOf(text.charAt(end-1))>=0)end--;
+            link(text,start,end,TextUtils.substring(text,start,end));
+        }
+        view.setLinkTextColor(BLUE);
+        view.setText(text);
+        if(text.getSpans(0,text.length(),URLSpan.class).length>0)
+            view.setMovementMethod(LinkMovementMethod.getInstance());
     }
     private static void inline(SpannableStringBuilder out,String line) {
         Matcher m=INLINE.matcher(line);
@@ -31,11 +61,11 @@ final class RichText {
                 span(out,new ForegroundColorSpan(GREEN),from);
                 span(out,new BackgroundColorSpan(DARKGREEN),from);
             } else if(m.group(2)!=null) {
-                out.append(m.group(2));
+                inline(out,m.group(2)); // Bold content may itself be a Markdown link.
                 span(out,new StyleSpan(Typeface.BOLD),from);
             } else {
                 out.append(m.group(3)).append(" (").append(m.group(4)).append(")");
-                span(out,new ForegroundColorSpan(BLUE),from);
+                link(out,from,out.length(),m.group(4));
             }
             cursor=m.end();
         }
@@ -108,7 +138,7 @@ final class RichText {
         v.setTextIsSelectable(true);
         v.setLineSpacing(ui.dp(4),1);
         v.setBreakStrategy(Layout.BREAK_STRATEGY_SIMPLE);
-        v.setText(body);
+        show(v,body);
         box.addView(v,ui.size(-1,-2));
     }
     private static LinearLayout panel(Ui ui,LinearLayout box,String language,String text) {
@@ -144,7 +174,7 @@ final class RichText {
                 if(r==0)cell.setAccessibilityHeading(true);
                 SpannableStringBuilder value=new SpannableStringBuilder();
                 if(c<table.rows.get(r).size())inline(value,table.rows.get(r).get(c));
-                cell.setText(value);
+                show(cell,value);
                 row.addView(cell,new TableRow.LayoutParams(-2,-2));
             }
             TableLayout.LayoutParams params=new TableLayout.LayoutParams(-1,-2);
@@ -164,7 +194,7 @@ final class RichText {
             while(m.find())src.setSpan(new ForegroundColorSpan(text.charAt(m.start())=='+'?GREEN:
                 text.charAt(m.start())=='-'?RED:BLUE),m.start(),m.end(),FLAGS);
         }
-        v.setText(src);
+        show(v,src);
         HorizontalScrollView pan=new HorizontalScrollView(ui);
         pan.setHorizontalFadingEdgeEnabled(true);
         pan.setFadingEdgeLength(ui.dp(18));
