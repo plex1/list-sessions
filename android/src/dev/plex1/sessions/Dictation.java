@@ -130,7 +130,7 @@ final class Dictation {
             String text=null,error=null;
             try{
                 request.put("audio",Base64.encodeToString(pcm,0,count,Base64.NO_WRAP|Base64.URL_SAFE));
-                text=connection.dictate(request).getString("text");
+                text=connection.independentRequest(request).getString("text");
             }catch(Exception e){
                 error=e instanceof Connection.RemoteError?e.getMessage():"Dictation failed. Check your connection.";
             }

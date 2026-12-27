@@ -16,6 +16,9 @@ final class RichText {
     private static final Pattern WEB=Pattern.compile("(?i)\\b(?:https?://|www\\.)[^\\s<>\\\"`]+");
     private static final Pattern HEADING=Pattern.compile("^(#{1,4})\\s+(.+)$");
     private static final Pattern BULLET=Pattern.compile("^(\\s*)([-*+]|\\d+[.)])\\s+(.+)$");
+    // Skip inline code and leave web URLs to the normal, user-initiated link handler.
+    private static final Pattern IMAGE=Pattern.compile("\\x60[^\\x60]*\\x60|(?<!\\\\)!\\[([^\\]]*)\\]\\("
+        +"(?!\\s*<?(?:[a-zA-Z][a-zA-Z0-9+.-]*:|//))((?:[^()\\n]++|\\([^()\\n]*\\))++)\\)");
     private static final int FLAGS=Spanned.SPAN_EXCLUSIVE_EXCLUSIVE;
 
     private static void span(SpannableStringBuilder out, Object style, int start) {
@@ -72,6 +75,9 @@ final class RichText {
         out.append(line,cursor,line.length());
     }
     static void message(Ui ui,LinearLayout box,String text) {
+        message(ui,box,text,null);
+    }
+    static void message(Ui ui,LinearLayout box,String text,SessionReader reader) {
         String[] lines=text.replace("\r\n","\n").split("\n");
         SpannableStringBuilder body=new SpannableStringBuilder();
         int panels=0, cellsLeft=512;
@@ -106,6 +112,27 @@ final class RichText {
             if(trim.isEmpty()){
                 if(body.length()>0 && body.charAt(body.length()-1)!='\n')body.append('\n');
                 continue;
+            }
+            if(reader!=null && line.contains("![")){
+                Matcher image=IMAGE.matcher(line);
+                int cursor=0;
+                while(panels<24 && image.find()){
+                    if(image.group(1)==null)continue;
+                    String before=line.substring(cursor,image.start()).trim();
+                    if(!before.isEmpty()){
+                        if(body.length()>0)body.append('\n');
+                        inline(body,before);
+                    }
+                    prose(ui,box,body);
+                    body=new SpannableStringBuilder();
+                    box.addView(new ChatImage(reader,image.group(1),image.group(2)),ui.size(-1,-2));
+                    cursor=image.end();
+                    panels++;
+                }
+                if(cursor>0){
+                    line=line.substring(cursor).trim();
+                    if(line.isEmpty())continue;
+                }
             }
             Matcher title=HEADING.matcher(line),bullet=BULLET.matcher(line);
             boolean heading=title.matches(),list=bullet.matches(),quote=line.startsWith("> ");

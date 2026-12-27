@@ -72,6 +72,39 @@ class MobileTests(SessionFixture):
         path.write_text(json.dumps(dict(type="user", message=dict(content="new"))) + "\n")
         self.assertEqual(self.read(view="chat")["messages"], [dict(role="user", text="new")])
 
+    def test_image_must_be_linked_by_active_chat_and_inside_its_directory(self):
+        import base64
+        self.panes[0]["foreground_cwd"] = str(self.repo)
+        target = dict(pane="w1:p1", terminal="term_1", session=self.parent["id"], agent="claude")
+        directory = self.repo / "proofstream/results"
+        directory.mkdir(parents=True)
+        source = "./proofstream/results/decode.png"
+        data = b"\x89PNG\r\n\x1a\n" + b"example"
+        (directory / "decode.png").write_bytes(data)
+        (directory / "other.png").write_bytes(data)
+        (directory / "fig 1.png").write_bytes(data)
+        (self.repo.parent / "outside.png").write_bytes(data)
+        (self.repo / "escape.png").symlink_to(self.repo.parent / "outside.png")
+        (self.repo / "wrong.png").write_text("private text")
+        (self.repo / "big.png").write_bytes(data)
+        with (self.repo / "big.png").open("ab") as file:
+            file.truncate(mobile["MAX_IMAGE"]+1)
+        escaped = '<proofstream/results/fig%201.png> "Title"'
+        blocked = ["../outside.png", "escape.png", "missing.png", "wrong.png", "big.png",
+                   "https://example.org/external.png", "file:///etc/passwd", "//example.org/file.png"]
+        text = "\n".join("![Decoder performance]("+ref+")" for ref in [source, escaped]+blocked)
+        with next(self.marker_dir.glob("*/*.jsonl")).open("a") as f:
+            print(json.dumps(dict(type="assistant",message=dict(content=text))),file=f)
+        for ref in (source,escaped):
+            reply = self.ask("image",source=ref,**target)
+            self.assertEqual(base64.b64decode(reply["image"]),data)
+        for ref in blocked+["./proofstream/results/other.png"]:
+            with self.subTest(ref=ref),self.assertRaises(s.SessionError):
+                self.ask("image",source=ref,cwd=str(self.repo.parent),**target)
+        with self.assertRaisesRegex(s.SessionError,"occupant changed"):
+            self.ask("image",source=source,**dict(target,session="stale"))
+        self.assertNotIn("image",self.read(view="chat"))
+
     def test_codex_chat_and_event_fallback(self):
         ref = dict(self.parent, agent="codex")
         self.panes[0] = pane(1, ref, "working")

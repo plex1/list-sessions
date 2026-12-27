@@ -237,6 +237,16 @@ from the same checkout and reconnect.
 
 ### Reading a session on a phone
 
+- **Chat** shows local Markdown images such as
+  `![Decoder performance](./proofstream/results/decode.png)` inline.
+  Tap a chart to enlarge it, pinch or double-tap to zoom and drag to pan.
+  The newest eight images get automatic previews. Tap older captions to
+  open them. If a file is still being generated, tap the error to retry.
+  Live and History show terminal text.
+- The helper reads images over SSH only when linked in the current chat
+  and located inside the session's working directory. PNG, JPEG, GIF
+  and WebP files up to 4 MiB are supported as still images. Web addresses
+  remain clickable links and are never fetched automatically.
 - Tap a web link to open it in your browser or another app that handles it.
   Chat supports Markdown links, including links in tables. Visible HTTP,
   HTTPS and `www.` addresses also work in Live and History.

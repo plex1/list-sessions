@@ -14,6 +14,7 @@ import java.util.function.Consumer;
 public class MainActivity extends Ui {
     final Handler handler=new Handler(Looper.getMainLooper());
     final ExecutorService io=Executors.newSingleThreadExecutor();
+    final ExecutorService images=Executors.newSingleThreadExecutor();
     SharedPreferences prefs;
     Connection connection;
     String workspace="", address="", current="login", lastPage="tabs", query="", folder="";
@@ -69,7 +70,7 @@ public class MainActivity extends Ui {
         if(code==Dictation.PERMISSION && voice!=null)
             voice.permission(grants.length>0 && grants[0]==android.content.pm.PackageManager.PERMISSION_GRANTED);
     }
-    public void onDestroy(){ disconnect();io.shutdownNow();super.onDestroy(); }
+    public void onDestroy(){ disconnect();io.shutdownNow();images.shutdownNow();super.onDestroy(); }
     public void onBackPressed(){
         if(current.equals("terminal")) { if(lastPage.equals("tree")) tree();else home(); }
         else if(current.equals("tree") || current.equals("stats"))home();

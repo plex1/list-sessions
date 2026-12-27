@@ -17,7 +17,7 @@ final class SessionReader {
     final TextView latest;
     private final String[] choices={"chat","live","history"};
     private final TextView[] controls=new TextView[3];
-    private String shown="", raw="", agent="";
+    private String shown="", raw="", agent="", session="";
     private JSONArray messages=new JSONArray();
     private TextView grid;
     private boolean following=true, touching;
@@ -77,7 +77,7 @@ final class SessionReader {
     int position(){
         return restoreY>=0?restoreY:following?-1:scroll.getScrollY();
     }
-    private void follow() {
+    void follow() {
         if(following && !touching)scroll.post(()->{
             if(following && !touching)scroll.scrollTo(0,Math.max(0,content.getHeight()-scroll.getHeight()));
         });
@@ -129,6 +129,9 @@ final class SessionReader {
             version=result.optString("version");
             messages=result.optJSONArray("messages");
             agent=result.optJSONObject("pane").optString("agent");
+            String nextSession=result.optJSONObject("pane").optString("session");
+            if(!session.equals(nextSession))content.removeAllViews();
+            session=nextSession;
             drawMessages();
         }else{
             String text=result.optString("text");
@@ -149,6 +152,7 @@ final class SessionReader {
     }
 
     private void drawMessages(){
+        ArrayList<ChatImage> pictures=new ArrayList<>();
         // Keep existing text selections and code scroll positions when the agent appends.
         Map<String,ArrayDeque<View>> old=new HashMap<>();
         while(content.getChildCount()>0){
@@ -160,7 +164,12 @@ final class SessionReader {
             JSONObject message=messages.optJSONObject(i);
             String key=agent+message.toString();
             ArrayDeque<View> existing=old.get(key);
-            if(existing!=null && !existing.isEmpty()){content.addView(existing.remove());continue;}
+            if(existing!=null && !existing.isEmpty()){
+                LinearLayout row=(LinearLayout)existing.remove();
+                content.addView(row);
+                collectImages((LinearLayout)row.getChildAt(0),pictures);
+                continue;
+            }
             boolean user="user".equals(message.optString("role"));
             LinearLayout row=ui.box(false);
             row.setTag(key);
@@ -170,10 +179,19 @@ final class SessionReader {
             TextView name=ui.small(user?"YOU":agent.equals("codex")?"CODEX":"CLAUDE");
             name.setTextColor(user?BLUE:GREEN);
             item.addView(name);ui.gap(item,8);
-            RichText.message(ui,item,message.optString("text"));
+            RichText.message(ui,item,message.optString("text"),this);
+            collectImages(item,pictures);
             if(font(true)!=16)scale(item,font(true)/16f);
             row.addView(item,ui.size(-1,-2));ui.gap(row,16);
             content.addView(row,ui.size(-1,-2));
+        }
+        // Bound the decoded previews, prioritizing the newest results.
+        for(int i=pictures.size()-1;i>=0;i--)pictures.get(i).preview(i>=pictures.size()-8);
+    }
+    private void collectImages(LinearLayout item,List<ChatImage> pictures){
+        for(int i=0;i<item.getChildCount();i++){
+            View child=item.getChildAt(i);
+            if(child instanceof ChatImage)pictures.add((ChatImage)child);
         }
     }
     private void scale(View v,float factor){

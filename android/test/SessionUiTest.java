@@ -25,7 +25,50 @@ public class SessionUiTest {
         ui.workspace="w1";
         pane=ui.obj("id","p1","workspace","w1","terminal","term1","agent","codex","session","abc");
     }
-    @After public void close(){ui.io.shutdownNow();}
+    @After public void close(){ui.io.shutdownNow();ui.images.shutdownNow();}
+
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    @Test public void localChartShowsInlineAndOpensZoom() throws Exception {
+        ui.terminal(pane,"results");
+        LinearLayout box=ui.box(false);
+        RichText.message(ui,box,"Verified.\n\n![Decoder performance](./proofstream/results/decode.png)\nAfter",ui.reader);
+        assertEquals(3,box.getChildCount());
+        assertEquals("Verified.",((TextView)box.getChildAt(0)).getText().toString());
+        ChatImage chart=(ChatImage)box.getChildAt(1);
+        assertEquals("Decoder performance",chart.title);
+        assertEquals("./proofstream/results/decode.png",chart.source);
+        assertEquals("After",((TextView)box.getChildAt(2)).getText().toString());
+        android.graphics.Bitmap bitmap=android.graphics.Bitmap.createBitmap(1440,612,android.graphics.Bitmap.Config.ARGB_8888);
+        java.io.ByteArrayOutputStream bytes=new java.io.ByteArrayOutputStream();
+        bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG,100,bytes);
+        android.graphics.BitmapFactory.Options opts=new android.graphics.BitmapFactory.Options();
+        chart.showPreview(ChatImage.decode(bytes.toByteArray(),false,opts),opts.inSampleSize>1);
+        assertEquals(View.VISIBLE,chart.picture.getVisibility());
+        assertEquals(1440,chart.picture.getDrawable().getIntrinsicWidth());
+        assertEquals(612,chart.picture.getDrawable().getIntrinsicHeight());
+        ui.active=true;
+        chart.performClick();
+        android.app.Dialog viewer=org.robolectric.shadows.ShadowDialog.getLatestDialog();
+        assertTrue(viewer.isShowing());
+        assertTrue((viewer.getWindow().getAttributes().flags&WindowManager.LayoutParams.FLAG_SECURE)!=0);
+        viewer.dismiss();
+        chart.preview(false);
+        assertNull(chart.picture.getDrawable());
+    }
+
+    @Test public void codeAndWebLinksDoNotFetchSessionImages(){
+        ui.terminal(pane,"results");
+        LinearLayout box=ui.box(false);
+        RichText.message(ui,box,"`![example](file.png)`\n![remote](https://example.org/image.jpg)\n"
+            +"```\n![code](file.png)\n```",ui.reader);
+        for(int i=0;i<box.getChildCount();i++)assertFalse(box.getChildAt(i) instanceof ChatImage);
+        assertEquals("https://example.org/image.jpg",links((TextView)box.getChildAt(0))[0].getURL());
+        box.removeAllViews();
+        RichText.message(ui,box,"See ![a](fig (1).png) and ![](fig%202.png) here",ui.reader);
+        assertEquals(5,box.getChildCount());
+        assertEquals("fig (1).png",((ChatImage)box.getChildAt(1)).source);
+        assertEquals("fig%202.png",((ChatImage)box.getChildAt(3)).source);
+    }
 
     @Test public void workingAgentHasSeparateStopSendAndQueueControls() throws Exception {
         pane.put("status","working");

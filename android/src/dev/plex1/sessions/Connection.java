@@ -132,18 +132,18 @@ final class Connection {
         return response(input);
     }
 
-    // Upload/transcribe independently of the control channel and its polling deadline.
-    JSONObject dictate(JSONObject q) throws Exception {
+    // Keep image and audio transfers off the control channel and its polling deadline.
+    JSONObject independentRequest(JSONObject q) throws Exception {
         ChannelExec channel = (ChannelExec) ssh.openChannel("exec");
         try {
             channel.setCommand(HELPER);
-            BufferedReader voice = new BufferedReader(new InputStreamReader(channel.getInputStream(), StandardCharsets.UTF_8));
+            BufferedReader reply = new BufferedReader(new InputStreamReader(channel.getInputStream(), StandardCharsets.UTF_8));
             OutputStream upload = channel.getOutputStream();
             channel.connect(12000);
             upload.write(q.toString().getBytes(StandardCharsets.UTF_8));
             upload.write('\n');
             upload.flush();
-            return response(voice);
+            return response(reply);
         } finally {
             channel.disconnect();
         }
