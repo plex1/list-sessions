@@ -55,7 +55,8 @@ final class ChatImage extends LinearLayout {
     private void fetch(boolean open){
         Connection connection=ui.connection;
         if(connection==null || reader!=ui.reader)return;
-        JSONObject request=ui.terminalRequest("image","workspace",ui.workspace,"source",source);
+        JSONObject request=ui.terminalRequest("image","workspace",ui.workspace,"source",source,
+            "parents",FileLink.parents(this));
         loading=true;status.setText("Loading image…");
         ui.images.execute(()->{
             try{

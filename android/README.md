@@ -235,6 +235,39 @@ Time figures are estimates. See [how the metrics work](../README.md#activity-das
 If Stats is unavailable after upgrading, update both computer executables
 from the same checkout and reconnect.
 
+### Download and open files
+
+Tap a local Markdown link in **Chat**. For example,
+`[Experiment archive](proofstream/phase2/Proofstream-II.zip)` downloads
+the ZIP through your existing SSH connection. On Android 10 or later,
+look in **Downloads**. On Android 9 the system file picker asks where
+to save it. The progress dialog lets you cancel during transfer.
+
+| Tap a link to | Result |
+| --- | --- |
+| PDF | Open in the phone's PDF viewer |
+| Markdown | Read inside Sessions, including tables, math and local links relative to the document |
+| HTML | Ask Android to open the local file in a browser or HTML viewer |
+| ZIP or other files | Save a copy to the phone |
+
+**Long-press** a file link for **Download**, **Open with…**, **Share…** or
+**Copy path**. Open and share give the chosen app read-only access to that
+file. Some browsers restrict local HTML or scripts. If the viewer doesn't
+run an interactive page, download it and open it with a compatible browser.
+Only open HTML from a source you trust.
+
+Files stream over a separate SSH channel. Sessions verifies the size and
+SHA-256 digest before opening or saving them. Allow room for the temporary
+copy and the saved file. Preview and sharing copies stay in private app
+cache, with files older than a day cleaned up at startup. System cache
+cleanup can remove them sooner.
+
+The computer checks that the link belongs to the current chat and that the
+file stays inside the session's working directory. Links inside Markdown
+previews are checked through the original document, up to six levels deep.
+Markdown over 512 KiB downloads directly. Regular web links keep opening
+in the browser.
+
 ### Reading a session on a phone
 
 - **Chat** typesets inline math such as `$x^2$` or `\(x^2\)`. Put

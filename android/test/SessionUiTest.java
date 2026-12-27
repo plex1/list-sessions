@@ -25,7 +25,118 @@ public class SessionUiTest {
         ui.workspace="w1";
         pane=ui.obj("id","p1","workspace","w1","terminal","term1","agent","codex","session","abc");
     }
-    @After public void close(){ui.io.shutdownNow();ui.images.shutdownNow();}
+    @After public void close(){ui.files.close();ui.io.shutdownNow();ui.images.shutdownNow();}
+
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    @Test public void fileActionsAreSeparateFromBrowserLinksAndCode(){
+        ui.terminal(pane,"Proofstream");
+        LinearLayout box=ui.box(false);
+        RichText.message(ui,box,"[Illustrated brief](proofstream/phase2/Proofstream-II.pdf)\n"
+            +"[Paper](<paper notes.md> \"title\")\n[Web](https://example.org/data.zip) `[code](f.zip)`");
+        TextView view=(TextView)box.getChildAt(0);
+        Spanned text=(Spanned)view.getText();
+        FileLink[] files=text.getSpans(0,text.length(),FileLink.class);
+        assertEquals(2,files.length);
+        assertEquals("paper notes.md",files[1].path);
+        assertEquals(1,links(view).length);
+        assertNull(FileLink.parse("//external.site/file.zip"));
+        assertNull(FileLink.parse("file:///sdcard/a.md"));
+        assertNull(FileLink.parse("content://other.app/a"));
+        assertNull(FileLink.parse("#heading"));
+        view.measure(View.MeasureSpec.makeMeasureSpec(420,View.MeasureSpec.EXACTLY),
+                     View.MeasureSpec.makeMeasureSpec(0,View.MeasureSpec.UNSPECIFIED));
+        view.layout(0,0,view.getMeasuredWidth(),view.getMeasuredHeight());
+        MotionEvent touch=MotionEvent.obtain(0,10,MotionEvent.ACTION_DOWN,8,8,0);
+        assertSame(files[0],FileLink.hit(view,touch));
+        touch.recycle();
+        android.app.AlertDialog host=ui.dialog("Results").setView(box).show();
+        long now=android.os.SystemClock.uptimeMillis();
+        MotionEvent down=MotionEvent.obtain(now,now,MotionEvent.ACTION_DOWN,8,8,0);
+        view.dispatchTouchEvent(down);
+        down.recycle();
+        Shadows.shadowOf(android.os.Looper.getMainLooper()).idleFor(1,java.util.concurrent.TimeUnit.SECONDS);
+        android.app.AlertDialog dialog=org.robolectric.shadows.ShadowAlertDialog.getLatestAlertDialog();
+        assertNotSame(host,dialog);
+        assertEquals(4,dialog.getListView().getCount());
+        assertEquals("Download",dialog.getListView().getItemAtPosition(0));
+        assertEquals("Copy path",dialog.getListView().getItemAtPosition(3));
+        dialog.dismiss();
+        host.dismiss();
+    }
+
+    @Test public void downloadPublishesOnlyAfterCopy() throws Exception {
+        android.net.Uri folder=android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI;
+        android.net.Uri destination=android.content.ContentUris.withAppendedId(folder,127);
+        java.io.ByteArrayOutputStream bytes=new java.io.ByteArrayOutputStream();
+        byte[] zip={1,2,3,4};
+        boolean[] published={false};
+        org.robolectric.shadows.ShadowContentResolver.registerProviderInternal("media",new ContentProvider(){
+            public boolean onCreate(){return true;}
+            public String getType(android.net.Uri uri){return null;}
+            public android.database.Cursor query(android.net.Uri uri,String[] a,String b,String[] c,String d){return null;}
+            public int delete(android.net.Uri u,String s,String[] a){fail("Unexpected delete");return 0;}
+            public android.net.Uri insert(android.net.Uri uri,ContentValues values){
+                assertEquals(folder,uri);
+                assertEquals("Proofstream-II.zip",values.getAsString("_display_name"));
+                assertEquals("application/zip",values.getAsString("mime_type"));
+                assertEquals(1,values.getAsInteger("is_pending").intValue());
+                return destination;
+            }
+            public int update(android.net.Uri uri,ContentValues values,String s,String[] a){
+                assertEquals(destination,uri);
+                assertArrayEquals(zip,bytes.toByteArray());
+                assertEquals(0,values.getAsInteger("is_pending").intValue());
+                published[0]=true;
+                return 1;
+            }
+        });
+        Shadows.shadowOf(ui.getContentResolver()).registerOutputStream(destination,bytes);
+        java.io.File file=SharedFile.create(ui,"Proofstream-II.zip");
+        java.nio.file.Files.write(file.toPath(),zip);
+        ui.files.publish(file,null);
+        assertTrue(published[0]);
+        assertFalse(file.exists());
+    }
+
+    @Test public void verifiedFilesGetReadOnlyGrantsAndIncompleteDownloadsAreRemoved() throws Exception {
+        byte[] data=new byte[170000];
+        new java.util.Random(1).nextBytes(data);
+        java.io.ByteArrayOutputStream stream=new java.io.ByteArrayOutputStream();
+        stream.write((ui.obj("size",data.length,"name","Proofstream-II.zip").toString()+"\n").getBytes("UTF-8"));
+        stream.write(data);
+        stream.write(java.security.MessageDigest.getInstance("SHA-256").digest(data));
+        long[] progress={0};
+        byte[] packet=stream.toByteArray();
+        java.io.File file=new FileTransfer().receive(ui,new java.io.ByteArrayInputStream(packet),
+            (done,size)->{assertEquals(data.length,size);progress[0]=done;});
+        assertEquals(data.length,progress[0]);
+        assertArrayEquals(data,java.nio.file.Files.readAllBytes(file.toPath()));
+        assertEquals(file,SharedFile.resolve(ui,SharedFile.uri(file)));
+        Intent share=FileActions.external(file,true);
+        assertEquals(Intent.ACTION_SEND,share.getAction());
+        assertEquals("application/zip",share.getType());
+        assertEquals(SharedFile.uri(file),share.getClipData().getItemAt(0).getUri());
+        assertEquals(Intent.FLAG_GRANT_READ_URI_PERMISSION,share.getFlags());
+        Intent view=FileActions.external(file,false);
+        assertEquals(Intent.ACTION_VIEW,view.getAction());
+        assertEquals("content",view.getScheme());
+        assertEquals("text/html",SharedFile.mime("Explorer.html"));
+        assertEquals("application/pdf",SharedFile.mime("brief.PDF"));
+        assertEquals("text/markdown",SharedFile.mime("README.md"));
+        java.io.File root=file.getParentFile().getParentFile();
+        SharedFile.discard(file);
+        int before=root.list().length;
+        assertThrows(java.io.IOException.class,()->SharedFile.create(ui,"../outside"));
+        assertThrows(java.io.EOFException.class,()->new FileTransfer().receive(ui,
+            new java.io.ByteArrayInputStream(packet,0,packet.length-1),(a,b)->{}));
+        packet[packet.length-1]^=1;
+        assertThrows(java.io.IOException.class,()->new FileTransfer().receive(ui,
+            new java.io.ByteArrayInputStream(packet),(a,b)->{}));
+        FileTransfer job=new FileTransfer();
+        assertThrows(java.io.InterruptedIOException.class,()->job.receive(ui,
+            new java.io.ByteArrayInputStream(packet),(a,b)->{if(a>0)job.cancel();}));
+        assertEquals(before,root.list().length);
+    }
 
     @Test public void mathMarkersStayOutsideCodePricesAndLinks(){
         LinearLayout box=ui.box(false);

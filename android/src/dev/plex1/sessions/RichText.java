@@ -39,7 +39,7 @@ final class RichText {
         Matcher urls=WEB.matcher(text);
         while(urls.find()){
             int start=urls.start(),end=urls.end();
-            if(text.getSpans(start,end,URLSpan.class).length!=0)continue;
+            if(text.getSpans(start,end,ClickableSpan.class).length!=0)continue;
             int balance=0;
             for(int i=start;i<end;i++){
                 char ch=text.charAt(i);
@@ -53,8 +53,9 @@ final class RichText {
         Typesetter.Mark[] marks=text.getSpans(0,text.length(),Typesetter.Mark.class);
         if(marks.length==0)view.setText(text);
         else view.setText(text,TextView.BufferType.SPANNABLE);
-        if(text.getSpans(0,text.length(),URLSpan.class).length>0)
+        if(text.getSpans(0,text.length(),ClickableSpan.class).length>0)
             view.setMovementMethod(LinkMovementMethod.getInstance());
+        if(text.getSpans(0,text.length(),FileLink.class).length>0)FileLink.gestures(view);
         if(marks.length>0 && view.getContext() instanceof MainActivity){
             SessionReader reader=((MainActivity)view.getContext()).reader;
             if(reader!=null)for(Typesetter.Mark mark:marks)reader.typesetter.inline(view,mark);
@@ -77,7 +78,9 @@ final class RichText {
                 span(out,new StyleSpan(Typeface.BOLD),from);
             } else if(m.group(3)!=null){
                 out.append(m.group(3)).append(" (").append(m.group(4)).append(")");
-                link(out,from,out.length(),m.group(4));
+                FileLink file=WEB.matcher(m.group(4)).matches()?null:FileLink.parse(m.group(4));
+                if(file!=null)span(out,file,from);
+                else link(out,from,out.length(),m.group(4));
             } else {
                 out.append(m.group());
                 for(int i=5;i<=8;i++)if(m.group(i)!=null)

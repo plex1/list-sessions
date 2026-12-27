@@ -132,6 +132,12 @@ final class Connection {
         return response(input);
     }
 
+    ChannelExec fileChannel() throws JSchException {
+        ChannelExec channel=(ChannelExec)ssh.openChannel("exec");
+        channel.setCommand(HELPER+" --download");
+        return channel;
+    }
+
     // Keep image and audio transfers off the control channel and its polling deadline.
     JSONObject independentRequest(JSONObject q) throws Exception {
         ChannelExec channel = (ChannelExec) ssh.openChannel("exec");

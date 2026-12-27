@@ -13,6 +13,7 @@ import sys
 import time
 import uuid
 from collections import deque
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import unquote, urlsplit
@@ -404,45 +405,105 @@ class Conversation:
 
 
 MAX_IMAGE = 4 * 1024 * 1024
+MAX_DOCUMENT = 512 * 1024
 
 
-def chat_image(req, live, conversation):
-    """Read only an image linked by the currently verified chat, inside its own directory."""
-    source = required(req, "source", 2048)
-    if not live["session"] or not Path(live["cwd"]).is_absolute():
-        raise Error("Image needs a session and working directory.")
-    reference = re.compile(r"!\[[^\]\n]*\]\(" + re.escape(source) + r"\)")
-    if not any(reference.search(m["text"]) for m in conversation.read(live)):
-        raise Error("Image link is no longer in the current chat.")
-    # Allow a Markdown title and angle brackets around paths with spaces.
+@contextmanager
+def local_file(root, base, source, texts, image=False):
+    """Only follow an exact Markdown destination under the verified session root."""
+    reference = re.compile((r"!" if image else "") + r"\[[^\]\n]*\]\(" + re.escape(source) + r"\)")
+    if not any(reference.search(text) for text in texts):
+        raise Error("File link is no longer in this conversation or document.")
     name = re.sub(r"""\s+(?:"[^"]*"|'[^']*')$""", "", source.strip())
     if name.startswith("<") and name.endswith(">"):
         name = name[1:-1]
     url = urlsplit(name)
-    if url.scheme or url.netloc or name.startswith("//"):
-        raise Error("Only local image paths are supported.")
+    if url.scheme or url.netloc or not url.path or name.startswith("//"):
+        raise Error("Only local file paths are supported.")
     try:
-        root = Path(live["cwd"]).resolve(strict=True)
-        path = (root / unquote(url.path)).resolve(strict=True)
-        if root not in path.parents or path.suffix.lower() not in {".png", ".jpg", ".jpeg", ".gif", ".webp"}:
-            raise Error("Use a PNG, JPEG, GIF or WebP in this session’s directory.")
-        # Open the resolved path component by component. A symlink swapped in
-        # after the containment check must not redirect a background fetch.
+        path = (base / unquote(url.path)).resolve(strict=True)
+        if root not in path.parents:
+            raise Error("File is outside the session’s working directory.")
+        # Open the resolved path component by component to prevent a symlink
+        # swapped in after the containment check from redirecting the transfer.
         fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
             for component in path.relative_to(root).parts:
                 child = os.open(component, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=fd)
                 os.close(fd)
                 fd = child
-            info = os.fstat(fd)
-            if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_IMAGE:
-                raise Error("Image must be a regular file up to 4 MiB.")
-            with os.fdopen(fd, "rb", closefd=False) as stream:
-                data = stream.read(MAX_IMAGE + 1)
-        finally:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise Error("Choose a regular file.")
+            stream = os.fdopen(fd, "rb")
+        except BaseException:
             os.close(fd)
+            raise
     except (OSError, RuntimeError, ValueError):
-        raise Error("Image not found in this session’s directory.")
+        raise Error("File not found in this session’s directory.")
+    with stream:
+        yield path, stream
+
+
+def linked_file(req, live, conversation, image=False):
+    if not live["session"] or not Path(live["cwd"]).is_absolute():
+        raise Error("File needs a session and working directory.")
+    root = base = Path(live["cwd"]).resolve(strict=True)
+    texts = (m["text"] for m in conversation.read(live))
+    parents = req.get("parents", [])
+    if not isinstance(parents, list) or len(parents) > 6:
+        raise Error("Too many nested documents.")
+    for parent in parents:
+        ref = required({"source": parent}, "source", 2048)
+        with local_file(root, base, ref, texts) as (path, stream):
+            if path.suffix.lower() not in (".md", ".markdown"):
+                raise Error("Only Markdown documents can contain nested links.")
+            document = stream.read(MAX_DOCUMENT + 1)
+            if len(document) > MAX_DOCUMENT:
+                raise Error("Document too large to preview.")
+            texts = [document.decode("utf-8", "replace")]
+            base = path.parent
+    return local_file(root, base, required(req, "source", 2048), texts, image)
+
+
+def download(req, output):
+    """Dedicated SSH channel. Send a JSON header, exact file bytes, then a SHA-256 trailer."""
+    if not isinstance(req, dict) or req.get("op") != "download":
+        raise Error("Invalid download request.")
+    live = check_occupant(req, checked_pane(req))
+    with linked_file(req, live, Conversation()) as (path, stream):
+        before = os.fstat(stream.fileno())
+        left = before.st_size
+        output.write((json.dumps(dict(size=left, name=path.name)) + "\n").encode())
+        digest = hashlib.sha256()
+        while left:
+            data = stream.read(min(left, 65536))
+            if not data:
+                return
+            digest.update(data)
+            output.write(data)
+            left -= len(data)
+        after = os.fstat(stream.fileno())
+        if (after.st_size, after.st_mtime_ns) == (before.st_size, before.st_mtime_ns):
+            output.write(digest.digest())
+
+
+def serve_download():
+    raw = sys.stdin.buffer.readline(128001)
+    try:
+        if len(raw) > 128000:
+            raise Error("Request too large")
+        download(json.loads(raw), sys.stdout.buffer)
+    except (Error, OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
+        # A short stream is rejected by the client, including a changed file.
+        if not isinstance(exc, BrokenPipeError):
+            print(json.dumps(dict(error=str(exc)[:512] or "Download failed")), flush=True)
+
+
+def chat_image(req, live, conversation):
+    with linked_file(req, live, conversation, image=True) as (path, stream):
+        if path.suffix.lower() not in {".png", ".jpg", ".jpeg", ".gif", ".webp"}:
+            raise Error("Use a PNG, JPEG, GIF or WebP in this session’s directory.")
+        data = stream.read(MAX_IMAGE + 1)
     if len(data) > MAX_IMAGE or not (data.startswith((b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff", b"GIF87a", b"GIF89a"))
                                     or data.startswith(b"RIFF") and data[8:12] == b"WEBP"):
         raise Error("Invalid or unsupported image.")
@@ -732,7 +793,9 @@ def serve():
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] == ["--voice-worker"]:
+    if sys.argv[1:] == ["--download"]:
+        serve_download()
+    elif sys.argv[1:] == ["--voice-worker"]:
         voice_worker()
     elif len(sys.argv) == 4 and sys.argv[1] == "--queue-worker":
         run_queue(*sys.argv[2:])

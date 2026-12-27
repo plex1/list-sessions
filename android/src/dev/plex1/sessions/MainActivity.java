@@ -15,6 +15,7 @@ public class MainActivity extends Ui {
     final Handler handler=new Handler(Looper.getMainLooper());
     final ExecutorService io=Executors.newSingleThreadExecutor();
     final ExecutorService images=Executors.newSingleThreadExecutor();
+    final FileActions files=new FileActions(this);
     SharedPreferences prefs;
     Connection connection;
     String workspace="", address="", current="login", lastPage="tabs", query="", folder="";
@@ -50,12 +51,14 @@ public class MainActivity extends Ui {
 
     public void onCreate(Bundle state) {
         super.onCreate(state);
+        io.execute(()->SharedFile.clean(this));
         prefs=getSharedPreferences("settings",MODE_PRIVATE);
         drafts=new DraftStore(getSharedPreferences("drafts",MODE_PRIVATE),null);
         login("",true);
     }
     public void onResume(){
         super.onResume();active=true;
+        files.resume();
         if(reconnect!=null)reconnect.run();
         handler.post(tick);
     }
@@ -70,7 +73,12 @@ public class MainActivity extends Ui {
         if(code==Dictation.PERMISSION && voice!=null)
             voice.permission(grants.length>0 && grants[0]==android.content.pm.PackageManager.PERMISSION_GRANTED);
     }
+    @Override protected void onActivityResult(int code,int result,Intent data){
+        super.onActivityResult(code,result,data);
+        if(code==FileActions.SAVE_AS)files.picked(result==RESULT_OK && data!=null?data.getData():null);
+    }
     public void onDestroy(){
+        files.close();
         if(reader!=null)reader.typesetter.close();
         disconnect();io.shutdownNow();images.shutdownNow();super.onDestroy();
     }
@@ -87,6 +95,7 @@ public class MainActivity extends Ui {
         busy=false;polling=false;
     }
     void clear(String name) {
+        files.reset();
         if(reader!=null)reader.typesetter.close();
         if(voice!=null)voice.discard();
         voice=null;controls=null;sendButton=null;
@@ -493,6 +502,7 @@ public class MainActivity extends Ui {
             target.optString("terminal"),target.optString("id",target.optString("pane")),
             target.optString("agent"),target.optString("session"))).toString();
         if(next.equals(draftId))return;
+        files.reset();
         if(voice!=null)voice.discard();
         saveDraft();
         draftId=next;

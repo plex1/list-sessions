@@ -105,6 +105,35 @@ class MobileTests(SessionFixture):
             self.ask("image",source=source,**dict(target,session="stale"))
         self.assertNotIn("image",self.read(view="chat"))
 
+    def test_download_stream_and_nested_markdown_are_bound_to_chat(self):
+        import io
+        import hashlib
+        self.panes[0]["foreground_cwd"] = str(self.repo)
+        folder = self.repo / "report"
+        folder.mkdir()
+        data = bytes(range(256)) * 17000
+        (folder/"files.zip").write_bytes(data)
+        (folder/"paper notes.md").write_text("[Archive](files.zip)\n[Outside](../../outside.pdf)")
+        (self.repo.parent/"outside.pdf").write_bytes(b"unrelated")
+        (folder/"redirect.pdf").symlink_to(self.repo.parent/"outside.pdf")
+        ref = "report/paper%20notes.md"
+        with next(self.marker_dir.glob("*/*.jsonl")).open("a") as f:
+            print(json.dumps(dict(type="assistant",message=dict(content=f"[Report]({ref}) "
+                "[Test](report/redirect.pdf) [Web](https://example.org/a.pdf)"))),file=f)
+        req = dict(op="download", workspace="w1", pane="w1:p1", terminal="term_1",
+                   session=self.parent["id"], agent="claude", source="files.zip", parents=[ref])
+        output = io.BytesIO()
+        mobile["download"](req, output)
+        output.seek(0)
+        self.assertEqual(json.loads(output.readline()),dict(size=len(data),name="files.zip"))
+        self.assertEqual(output.read(len(data)),data)
+        self.assertEqual(output.read(),hashlib.sha256(data).digest())
+        for changes in (dict(session="stale"), dict(terminal="stale"), dict(source="../../outside.pdf"),
+                        dict(source="report/files.zip",parents=[]), dict(source="report/redirect.pdf",parents=[]),
+                        dict(source="https://example.org/a.pdf",parents=[]),dict(parents=[ref]*7)):
+            with self.subTest(changes=changes), self.assertRaises(s.SessionError):
+                mobile["download"](dict(req,**changes),io.BytesIO())
+
     def test_codex_chat_and_event_fallback(self):
         ref = dict(self.parent, agent="codex")
         self.panes[0] = pane(1, ref, "working")
