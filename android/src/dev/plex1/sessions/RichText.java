@@ -12,7 +12,10 @@ import static dev.plex1.sessions.Ui.*;
 
 /** Selectable native text. Never evaluate session output as HTML or terminal commands. */
 final class RichText {
-    private static final Pattern INLINE=Pattern.compile("`([^`\\n]+)`|\\*\\*([^*\\n]+)\\*\\*|\\[([^\\]\\n]+)\\]\\(((?:[^()\\n]++|\\([^()\\n]*\\))++)\\)");
+    private static final Pattern INLINE=Pattern.compile("`([^`\\n]+)`|\\*\\*([^*\\n]+)\\*\\*|\\[([^\\]\\n]+)\\]\\(((?:[^()\\n]++|\\([^()\\n]*\\))++)\\)"
+        +"|(?<!\\\\)(?:\\\\\\((.+?)\\\\\\)|\\\\\\[(.+?)\\\\\\]|\\$\\$(.+?)\\$\\$"
+        +"|(?<!\\$)\\$(?![\\s$])([^$\\n]+?)(?<![\\s\\\\])\\$(?![\\d$]))");
+    private static final Pattern ENVIRONMENT=Pattern.compile("^\\\\begin\\{((?:align|aligned|equation|gather|multline|[bpvV]?matrix|cases)\\*?)\\}");
     private static final Pattern WEB=Pattern.compile("(?i)\\b(?:https?://|www\\.)[^\\s<>\\\"`]+");
     private static final Pattern HEADING=Pattern.compile("^(#{1,4})\\s+(.+)$");
     private static final Pattern BULLET=Pattern.compile("^(\\s*)([-*+]|\\d+[.)])\\s+(.+)$");
@@ -47,9 +50,15 @@ final class RichText {
             link(text,start,end,TextUtils.substring(text,start,end));
         }
         view.setLinkTextColor(BLUE);
-        view.setText(text);
+        Typesetter.Mark[] marks=text.getSpans(0,text.length(),Typesetter.Mark.class);
+        if(marks.length==0)view.setText(text);
+        else view.setText(text,TextView.BufferType.SPANNABLE);
         if(text.getSpans(0,text.length(),URLSpan.class).length>0)
             view.setMovementMethod(LinkMovementMethod.getInstance());
+        if(marks.length>0 && view.getContext() instanceof MainActivity){
+            SessionReader reader=((MainActivity)view.getContext()).reader;
+            if(reader!=null)for(Typesetter.Mark mark:marks)reader.typesetter.inline(view,mark);
+        }
     }
     private static void inline(SpannableStringBuilder out,String line) {
         Matcher m=INLINE.matcher(line);
@@ -66,13 +75,38 @@ final class RichText {
             } else if(m.group(2)!=null) {
                 inline(out,m.group(2)); // Bold content may itself be a Markdown link.
                 span(out,new StyleSpan(Typeface.BOLD),from);
-            } else {
+            } else if(m.group(3)!=null){
                 out.append(m.group(3)).append(" (").append(m.group(4)).append(")");
                 link(out,from,out.length(),m.group(4));
+            } else {
+                out.append(m.group());
+                for(int i=5;i<=8;i++)if(m.group(i)!=null)
+                    span(out,new Typesetter.Mark(m.group(i)),from);
             }
             cursor=m.end();
         }
         out.append(line,cursor,line.length());
+    }
+    // Return the closing line, leaving unfinished streamed math untouched.
+    static int displayMath(String[] lines,int index,StringBuilder tex){
+        String first=lines[index].trim();
+        Matcher env=ENVIRONMENT.matcher(first);
+        boolean environment=env.find();
+        String end=environment?"\\end{"+env.group(1)+"}":
+            first.startsWith("\\[")?"\\]":first.startsWith("$$")?"$$":null;
+        if(end==null)return -1;
+        for(int i=index;i<lines.length && tex.length()<12000;i++){
+            String part=i==index && !environment?first.substring(2):lines[i].trim();
+            if(part.startsWith("```") || part.startsWith("~~~"))return -1;
+            int close=part.indexOf(end);
+            if(close>=0){
+                if(!part.substring(close+end.length()).trim().isEmpty())return -1;
+                tex.append(part,0,environment?close+end.length():close);
+                return i;
+            }
+            tex.append(part).append('\n');
+        }
+        return -1;
     }
     static void message(Ui ui,LinearLayout box,String text) {
         message(ui,box,text,null);
@@ -84,6 +118,16 @@ final class RichText {
         for(int i=0;i<lines.length;i++){
             String line=lines[i], trim=line.trim();
             boolean fenced=trim.startsWith("```") || trim.startsWith("~~~");
+            if(!fenced && panels<24 && (trim.startsWith("\\") || trim.startsWith("$$"))){
+                StringBuilder tex=new StringBuilder();
+                int end=displayMath(lines,i,tex);
+                if(end>=i && !tex.toString().trim().isEmpty()){
+                    prose(ui,box,body);
+                    body=new SpannableStringBuilder();
+                    code(ui,box,"math",tex.toString().trim());
+                    panels++;i=end;continue;
+                }
+            }
             MarkdownTable table=fenced || panels>=24?null:MarkdownTable.parse(lines,i);
             if((fenced || table!=null) && panels++<24){
                 prose(ui,box,body);
@@ -227,5 +271,11 @@ final class RichText {
         pan.setFadingEdgeLength(ui.dp(18));
         pan.setScrollbarFadingEnabled(false);
         pan.addView(v);panel.addView(pan);
+        String kind=language.toLowerCase(java.util.Locale.ROOT);
+        if((kind.equals("mermaid") || kind.equals("math") || kind.equals("tex") || kind.equals("latex"))
+                && ui instanceof MainActivity){
+            SessionReader reader=((MainActivity)ui).reader;
+            if(reader!=null)reader.typesetter.block(panel,pan,kind,text);
+        }
     }
 }

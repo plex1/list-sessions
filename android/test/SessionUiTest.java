@@ -27,6 +27,43 @@ public class SessionUiTest {
     }
     @After public void close(){ui.io.shutdownNow();ui.images.shutdownNow();}
 
+    @Test public void mathMarkersStayOutsideCodePricesAndLinks(){
+        LinearLayout box=ui.box(false);
+        String line="Use $x^2$ then \\(\\alpha_i\\), **$y$**. Pay $5 or $12. \\$literal\\$ "
+            +"`$ignore$` [site](https://example.net) and $$x+y$$";
+        RichText.message(ui,box,line);
+        TextView body=(TextView)box.getChildAt(0);
+        Spanned text=(Spanned)body.getText();
+        Typesetter.Mark[] marks=text.getSpans(0,text.length(),Typesetter.Mark.class);
+        assertEquals(4,marks.length);
+        assertEquals("x^2",marks[0].tex);
+        assertEquals("\\alpha_i",marks[1].tex);
+        assertEquals("y",marks[2].tex);
+        assertEquals("x+y",marks[3].tex);
+        assertEquals(1,links(body).length);
+        assertTrue(text.toString().contains("$ignore$"));
+    }
+    @Test public void mathBlocksLeaveIncompleteOutputAndCodeAlone(){
+        for(String raw:new String[]{"$$x+y$$","\\[\nx+y\n\\]","$$\nx+y\n$$"}){
+            StringBuilder tex=new StringBuilder();
+            String[] lines=raw.split("\n");
+            assertEquals(lines.length-1,RichText.displayMath(lines,0,tex));
+            assertEquals("x+y",tex.toString().trim());
+        }
+        assertEquals(-1,RichText.displayMath(new String[]{"\\[","x+y","```","\\]"},0,new StringBuilder()));
+        String env="\\begin{align*}\na &= 1\n\\end{align*}";
+        StringBuilder tex=new StringBuilder();
+        assertEquals(2,RichText.displayMath(env.split("\n"),0,tex));
+        assertEquals(env,tex.toString());
+        LinearLayout box=ui.box(false);
+        RichText.message(ui,box,"```python\n$x$\n```");
+        LinearLayout panel=(LinearLayout)box.getChildAt(1);
+        TextView code=(TextView)((HorizontalScrollView)panel.getChildAt(1)).getChildAt(0);
+        assertEquals("$x$",code.getText().toString());
+        Spanned src=(Spanned)code.getText();
+        assertEquals(0,src.getSpans(0,src.length(),Typesetter.Mark.class).length);
+    }
+
     @GraphicsMode(GraphicsMode.Mode.NATIVE)
     @Test public void localChartShowsInlineAndOpensZoom() throws Exception {
         ui.terminal(pane,"results");

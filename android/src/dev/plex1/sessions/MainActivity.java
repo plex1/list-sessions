@@ -70,7 +70,10 @@ public class MainActivity extends Ui {
         if(code==Dictation.PERMISSION && voice!=null)
             voice.permission(grants.length>0 && grants[0]==android.content.pm.PackageManager.PERMISSION_GRANTED);
     }
-    public void onDestroy(){ disconnect();io.shutdownNow();images.shutdownNow();super.onDestroy(); }
+    public void onDestroy(){
+        if(reader!=null)reader.typesetter.close();
+        disconnect();io.shutdownNow();images.shutdownNow();super.onDestroy();
+    }
     public void onBackPressed(){
         if(current.equals("terminal")) { if(lastPage.equals("tree")) tree();else home(); }
         else if(current.equals("tree") || current.equals("stats"))home();
@@ -84,6 +87,7 @@ public class MainActivity extends Ui {
         busy=false;polling=false;
     }
     void clear(String name) {
+        if(reader!=null)reader.typesetter.close();
         if(voice!=null)voice.discard();
         voice=null;controls=null;sendButton=null;
         screen++;

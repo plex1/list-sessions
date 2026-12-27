@@ -1,3 +1,9 @@
+MathJax 3.2.2 (https://github.com/mathjax/MathJax)
+Apache License 2.0, included in assets/mathjax-LICENSE.txt.
+
+Mermaid 13.0.0 (https://github.com/mermaid-js/mermaid)
+MIT license in assets/mermaid-LICENSE.txt. Additional notices are included in assets/mermaid.js.
+
 JSch 2.28.9 (https://github.com/mwiede/jsch) and bundled components
 
 JSch 0.0.* was released under the GNU LGPL license.  Later, we have switched

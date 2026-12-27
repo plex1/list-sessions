@@ -237,6 +237,16 @@ from the same checkout and reconnect.
 
 ### Reading a session on a phone
 
+- **Chat** typesets inline math such as `$x^2$` or `\(x^2\)`. Put
+  `$$…$$` or `\[…\]` on their own lines for a display equation.
+  Fenced blocks labeled `math`, `tex`, `latex` and `mermaid` render
+  as equations or diagrams. Tap a rendered block to zoom and pan.
+  **Source** shows the original text, **View** returns to the drawing
+  and **Copy** copies the source. Regular code blocks stay literal.
+- MathJax and Mermaid run locally in an isolated Android System WebView
+  with network access disabled. Keep WebView up to date. Unsupported
+  syntax, Mermaid configuration directives and oversized drawings
+  fall back to source text. Live and History keep the terminal layout.
 - **Chat** shows local Markdown images such as
   `![Decoder performance](./proofstream/results/decode.png)` inline.
   Tap a chart to enlarge it, pinch or double-tap to zoom and drag to pan.
@@ -282,9 +292,11 @@ lag behind Live while the agent writes its transcript.
 
 Use Linux, JDK 17, Python 3, curl and the Android SDK with platform 35 and
 build-tools 35.0.0. Set `JAVA_HOME` and `ANDROID_HOME`, then run
-`./android/build.sh`. The script fetches the pinned
-[JSch SSH library](https://github.com/mwiede/jsch) from Maven Central and checks
-its SHA-256 digest. It signs and verifies `android/out/Sessions.apk`.
+`./android/build.sh`. The script downloads the pinned
+[JSch SSH library](https://github.com/mwiede/jsch) from Maven Central
+and MathJax and Mermaid from npm. It verifies each SHA-256 digest and
+bundles the rendering scripts and licenses into the signed APK at
+`android/out/Sessions.apk`.
 
 Keep `android/out/local.p12` and `android/out/local.pass` private and backed
 up for future updates. Share only the APK. You can supply a signing keystore
@@ -292,4 +304,6 @@ with `SESSIONS_KEYSTORE` and `SESSIONS_STOREPASS`. Run `python3 -m unittest`
 from the repository root for the CLI and bridge tests.
 After building the app, run `./android/test/run.sh` with Maven and unzip
 installed for the Robolectric UI tests. The first run downloads the
-Android test framework.
+Android test framework. With Python Playwright and its Chromium browser
+installed, run `python3 android/test/render.py` to test the JavaScript
+inside the built APK offline.

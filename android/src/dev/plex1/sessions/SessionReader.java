@@ -11,6 +11,7 @@ import static dev.plex1.sessions.Ui.*;
 /** One reader for one live Herdr pane. The composer stays mounted across mode changes. */
 final class SessionReader {
     final MainActivity ui;
+    final Typesetter typesetter;
     final LinearLayout content, modes;
     final ScrollView scroll;
     final View keys;
@@ -26,6 +27,7 @@ final class SessionReader {
 
     SessionReader(MainActivity ui, View keys) {
         this.ui=ui;this.keys=keys;
+        typesetter=new Typesetter(this);
         modes=ui.box(true);ui.pad(modes,8,3);
         String[] labels={"Chat","Live","History"};
         for(int i=0;i<labels.length;i++){

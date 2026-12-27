@@ -9,7 +9,20 @@ api="$ANDROID_HOME/platforms/android-35/android.jar"
 mkdir -p out
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-mkdir -p "$tmp/classes" "$tmp/dex"
+mkdir -p "$tmp/classes" "$tmp/dex" "$tmp/assets"
+cp render/*.js render/*.html "$tmp/assets/"
+bundle_renderer(){
+    local name="$1" version="$2" hash="$3" entry="$4"
+    if [[ ! -f "out/$name-$version.tgz" ]]; then
+        curl -fLSs "https://registry.npmjs.org/$name/-/$name-$version.tgz" -o "$tmp/$name.tgz"
+        cp "$tmp/$name.tgz" "out/$name-$version.tgz"
+    fi
+    echo "$hash  out/$name-$version.tgz" | sha256sum -c -
+    tar xOzf "out/$name-$version.tgz" "package/$entry" > "$tmp/assets/$name.js"
+    tar xOzf "out/$name-$version.tgz" package/LICENSE > "$tmp/assets/$name-LICENSE.txt"
+}
+bundle_renderer mathjax 3.2.2 1b9c0a1c44df864e915690558e72adb9cc5203360daefd385084ced3b6c64c09 es5/tex-svg-full.js
+bundle_renderer mermaid 13.0.0 b53f1c4cf2da9c6c17fc1f09c47e5468a53df95b946bf971de53fcd675e0400f dist/mermaid.min.js
 if [[ ! -f out/jsch.jar ]]; then
     curl -fLSs https://repo.maven.apache.org/maven2/com/github/mwiede/jsch/2.28.9/jsch-2.28.9.jar -o "$tmp/jsch.jar"
     cp "$tmp/jsch.jar" out/jsch.jar
@@ -24,7 +37,7 @@ with zipfile.ZipFile("out/jsch.jar") as src, zipfile.ZipFile(sys.argv[1], "w") a
             dest.writestr(name, src.read(name))
 PY
 "$tools/aapt2" compile --dir res -o "$tmp/res.zip"
-"$tools/aapt2" link -I "$api" --manifest AndroidManifest.xml -o "$tmp/base.apk" "$tmp/res.zip"
+"$tools/aapt2" link -I "$api" --manifest AndroidManifest.xml -A "$tmp/assets" -o "$tmp/base.apk" "$tmp/res.zip"
 javac --release 8 -encoding UTF-8 -classpath "$api:$tmp/base.jar" -d "$tmp/classes" src/dev/plex1/sessions/*.java
 jar cf "$tmp/app.jar" -C "$tmp/classes" .
 "$tools/d8" --min-api 28 --release --lib "$api" --output "$tmp/dex" "$tmp/base.jar" "$tmp/app.jar"

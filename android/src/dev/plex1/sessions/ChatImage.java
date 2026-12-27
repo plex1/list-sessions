@@ -110,6 +110,10 @@ final class ChatImage extends LinearLayout {
     }
 
     private void enlarge(Bitmap bitmap){
+        enlarge(ui,title,bitmap,Color.WHITE);
+    }
+
+    static void enlarge(MainActivity ui,String title,Bitmap bitmap,int paper){
         if(!ui.active || ui.isFinishing() || ui.isDestroyed())return;
         Dialog dialog=new Dialog(ui,android.R.style.Theme_Material_NoActionBar);
         dialog.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
@@ -119,7 +123,7 @@ final class ChatImage extends LinearLayout {
         bar.addView(ui.clip(ui.label(title,16,TEXT,true)),ui.flex());
         bar.addView(ui.button("Close",GREEN,CARD,dialog::dismiss));
         box.addView(bar);
-        box.addView(new Zoom(ui,bitmap),ui.fill());
+        box.addView(new Zoom(ui,bitmap,paper),ui.fill());
         TextView hint=ui.label("Pinch or double-tap to zoom · Drag to pan",13,DIM,false);
         hint.setGravity(Gravity.CENTER);ui.pad(hint,6,12);box.addView(hint);
         dialog.setContentView(box);dialog.show();
@@ -134,8 +138,8 @@ final class ChatImage extends LinearLayout {
         final GestureDetector drag;
         float fit,ratio=1,x,y;
 
-        Zoom(MainActivity ui,Bitmap image){
-            super(ui);this.image=image;paint.setColor(Color.WHITE);
+        Zoom(MainActivity ui,Bitmap image,int paper){
+            super(ui);this.image=image;paint.setColor(paper);
             scale=new ScaleGestureDetector(ui,new ScaleGestureDetector.SimpleOnScaleGestureListener(){
                 @Override public boolean onScale(ScaleGestureDetector d){
                     zoom(d.getScaleFactor(),d.getFocusX(),d.getFocusY());return true;
