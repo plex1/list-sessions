@@ -11,6 +11,9 @@ without opening the picker.
 The [Android companion](android/README.md) connects over SSH, including
 through Tailscale. Browse the same session tree, switch between live Herdr
 tabs, send prompts, and complete branch and merge workflows on your phone.
+You can [dictate a draft](android/README.md#dictate-a-draft) with CPU Whisper,
+send a correction while an agent works, interrupt its current turn or
+[queue follow-ups](android/README.md#send-now-stop-or-queue) for idle turns.
 
 ```text
 ● [Claude] [main] Spire HDL development              c209a7c7

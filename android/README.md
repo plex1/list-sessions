@@ -3,8 +3,9 @@
 An Android 9+ client for the same Claude Code and Codex sessions and Herdr
 tabs you use on your computer. It connects over SSH and runs
 `~/.local/bin/list-sessions-mobile` on the computer. The helper speaks JSON
-over that connection and exits when you disconnect. No separate web service
-or Collie credentials are needed.
+over that connection. The interactive helper exits when you disconnect.
+A queued message starts a separate worker on the computer that can keep
+running after you disconnect. No web service or Collie credentials are needed.
 
 ## Set up the computer
 
@@ -122,9 +123,9 @@ launches an agent. Check the pane before repeating an interrupted action.
   Sessions encrypts drafts on the phone with an Android Keystore key and
   restores each draft only for the same host, workspace, pane and session.
   If the key is unavailable, new drafts stay in memory only. A successful
-  **Send** or **Paste** clears the submitted text and keeps newer edits.
+  **Send**, **Queue** or **Paste** clears the submitted text and keeps newer edits.
   The app never submits a draft automatically.
-- **Send** submits a prompt to an idle agent or runs a line in a terminal.
+- **Send** submits a prompt to the agent or runs a line in a terminal.
   **Paste** enters text without adding Enter. Use the scrollable key bar for
   approvals, blank answers, navigation and interrupts. Read the prompt first.
   Tapping **Tabs** or disconnecting keeps the remote processes running.
@@ -150,6 +151,71 @@ launches an agent. Check the pane before repeating an interrupted action.
   picker prompts in the new tab. Use **Merge…** for the handover and review.
   An existing idle parent can receive the review in its own tab.
   **Reparent…** previews the new destination and requires confirmation.
+
+### Send now, stop or queue
+
+Open a Claude or Codex tab. Use the controls above the message box.
+
+| Control | What happens |
+| --- | --- |
+| **Send now** | Pass a correction straight to a working agent. Its CLI decides whether to act during this turn or at the next opportunity. |
+| **Stop** | Confirm to send Escape once. The current turn can stop without closing the tab. This does not undo edits or clear the queue. |
+| **Queue** | Save a follow-up for the next idle turn. The number beside Queue opens the list. Tap a message to remove it. |
+| **Paste** | Enter text without submitting it. Check Live for approvals and other prompts. |
+
+For example, send “Keep the public interface unchanged” immediately, then
+queue “Run the integration tests and summarize failures”. If you need the
+agent to stay stopped, remove pending messages before pressing **Stop**.
+
+Queue appears when the session ID is known. It holds up to 20 messages per
+session and terminal. A worker on the SSH host waits for five continuous
+seconds of **Idle** or **Done** before each submission, in order. It waits
+through approval prompts. You can switch apps or disconnect the phone.
+Switching the terminal to another session prevents delivery to that session.
+If Herdr loses contact or delivery is uncertain, check the conversation and
+tap **!** to review the queue. Remove an already delivered message before
+resuming. The worker never retries an uncertain submission automatically.
+
+The computer stores pending messages as private, unencrypted files under
+`~/.claude/list-sessions/mobile-queue/` (or the configured Claude directory).
+Delivery or removal deletes the message. Disconnecting the phone does not
+cancel queued work. A permanently closed tab may leave a paused queue file.
+
+### Dictate a draft
+
+Tap **Mic**, allow microphone access and speak. Tap **Done** to transcribe,
+or **Discard** to cancel. At one minute the recording finishes automatically.
+Leaving the app while recording discards the unfinished audio. Wait for the
+text to appear at the cursor, check names and commands, then tap **Send** or
+**Queue**. Dictation alone never submits text. Stay in the same tab until
+the draft appears.
+
+Audio goes over the existing SSH connection. The helper and app hold audio
+in memory. Multilingual Whisper runs locally on the computer's CPU with
+INT8 weights. It uses vocabulary hints from the working directory, recent Git
+branches, linked session names, identifiers in the last eight messages and
+text near the cursor. These hints can improve spelling. They do not rewrite
+your instructions. The helper uses the offline model and needs no API key.
+
+For a new host, install the optional model once. These commands use Python
+3.10 with `venv` and download about 480 MB of model files plus dependencies.
+The other features work without this installation.
+
+```bash
+voice="$HOME/.local/share/list-sessions/voice"
+mkdir -p "$voice"
+python3.10 -m venv "$voice/venv"
+"$voice/venv/bin/python" -m pip install faster-whisper==1.2.1
+"$voice/venv/bin/python" - <<'PY'
+from pathlib import Path
+from huggingface_hub import snapshot_download
+from faster_whisper import WhisperModel
+model = Path.home() / ".local/share/list-sessions/voice/small"
+snapshot_download("Systran/faster-whisper-small", token=False, local_dir=model,
+                  allow_patterns=["config.json", "model.bin", "tokenizer.json", "vocabulary.*"])
+WhisperModel(str(model), device="cpu", compute_type="int8", local_files_only=True)
+PY
+```
 
 ### Activity dashboard
 

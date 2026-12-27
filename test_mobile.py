@@ -314,6 +314,120 @@ class MobileTests(SessionFixture):
         with self.assertRaisesRegex(s.SessionError, "Terminal changed"):
             self.ask("read", **target)
 
+    def test_send_now_stop_and_blocked_agent(self):
+        target = dict(pane="w1:p1", terminal="term_1", session=self.parent["id"])
+        for name in ("codex", "claude"):
+            target["agent"] = name
+            self.panes[0] = pane(1, dict(self.parent, agent=name), "working")
+            self.ask("send", text="different direction", **target)
+            self.assertEqual(self.calls[-1], ("agent", "prompt", "w1:p1", "different direction"))
+            self.ask("stop", **target)
+            self.assertEqual(self.calls[-1], ("pane", "send-keys", "w1:p1", "escape"))
+            self.panes[0]["agent_status"] = "blocked"
+            for op in ("send", "stop"):
+                with self.assertRaises(s.SessionError):
+                    self.ask(op, text="no", **target)
+            self.panes[0]["agent_status"] = "idle"
+            with self.assertRaises(s.SessionError):
+                self.ask("stop", **target)
+            with self.assertRaisesRegex(s.SessionError, "occupant changed"):
+                self.ask("stop", **dict(target, session="stale"))
+
+    def queue_setup(self):
+        worker = patch("subprocess.Popen")
+        start = worker.start()
+        self.addCleanup(worker.stop)
+        start.return_value.pid = os.getpid()
+        target = dict(pane="w1:p1", terminal="term_1", session=self.parent["id"], agent="claude")
+        self.panes[0]["agent_status"] = "working"
+        self.assertEqual(self.ask("enqueue", text="first", **target)["count"], 1)
+        path = next((self.marker_dir.parent/"list-sessions/mobile-queue").glob("*.json"))
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        self.assertTrue(start.call_args.kwargs["start_new_session"])
+        self.assertNotIn("first", str(start.call_args))
+        return target, path, start.call_args.args[0][-1], start
+
+    def test_queue_is_fifo_and_waits_for_stable_idle_per_turn(self):
+        target, path, token, start = self.queue_setup()
+        self.ask("enqueue", text="second", **target)
+        start.assert_called_once()
+        step = mobile["queue_step"]
+        self.assertEqual(step(path, token, None, 1), (True, None))
+        self.panes[0]["agent_status"] = "idle"
+        self.assertEqual(step(path, token, None, 2), (True, 2))
+        self.panes[0]["agent_status"] = "blocked"
+        self.assertEqual(step(path, token, 2, 8), (True, None))
+        self.panes[0]["agent_status"] = "done"
+        self.assertEqual(step(path, token, None, 10), (True, 10))
+        self.assertEqual(step(path, token, 10, 11), (True, 10))
+        self.assertFalse(any(c[:2] == ("agent", "prompt") for c in self.calls))
+        self.assertEqual(step(path, token, 10, 15), (True, None))
+        self.assertEqual(self.calls[-1][:4], ("agent", "prompt", "w1:p1", "first"))
+        self.assertEqual(self.read(view="chat")["queue"]["count"], 1)
+        self.assertEqual(step(path, token, None, 16), (True, 16))
+        self.assertEqual(step(path, token, 16, 21), (False, None))
+        self.assertEqual(self.calls[-1][:4], ("agent", "prompt", "w1:p1", "second"))
+        self.assertFalse(path.exists())
+
+    def test_queue_cancellation_and_reused_pane(self):
+        target, path, token, start = self.queue_setup()
+        item = self.ask("queue-list", **target)["items"][0]
+        self.assertEqual(self.ask("unqueue", item=item["id"], **target)["count"], 0)
+        self.ask("enqueue", text="new", **target)
+        self.assertEqual(mobile["queue_step"](path, token, 0, 10), (False, None))
+        self.panes[0]["terminal_id"] = "replacement"
+        self.panes[0]["agent_status"] = "idle"
+        self.assertEqual(mobile["queue_step"](path, start.call_args.args[0][-1], 0, 10), (False, None))
+        self.assertIn("paused", mobile["load_queue"](path)["error"])
+        self.assertFalse(any(c[:2] == ("agent", "prompt") for c in self.calls))
+        self.panes[0] = dict(pane(1), agent="claude")
+        with self.assertRaisesRegex(s.SessionError, "confirmed"):
+            self.ask("enqueue", text="hello", **dict(target, session=""))
+
+    def test_queue_pauses_on_ambiguous_delivery_without_replay(self):
+        target, path, token, start = self.queue_setup()
+        self.panes[0]["agent_status"] = "idle"
+        def fail(*args, **kwargs):
+            if args[:2] == ("agent", "prompt"):
+                raise s.SessionError("lost reply")
+            return self.cli(*args, **kwargs)
+        with patch.dict(self.api, h=fail):
+            self.assertEqual(mobile["queue_step"](path, token, 0, 10), (False, None))
+        self.assertIn("uncertain", self.ask("queue-list", **target)["error"])
+        self.assertEqual(mobile["queue_step"](path, token, 0, 18), (False, None))
+        self.assertEqual(self.ask("queue-resume", **target)["count"], 1)
+        self.assertEqual(start.call_count, 2)
+        self.assertNotEqual(token, start.call_args.args[0][-1])
+
+    def test_dictation_hints_validation_and_private_audio(self):
+        import base64
+        home = self.repo.parent/"voice"
+        for part in ("venv/bin/python", "small/model.bin"):
+            (home/part).parent.mkdir(parents=True)
+            (home/part).touch()
+        target = dict(pane="w1:p1", terminal="term_1", session=self.parent["id"], agent="claude")
+        pcm = b"\xff\xfe"*80000
+        data = base64.urlsafe_b64encode(pcm).decode()
+        self.panes[0]["cwd"] = str(self.repo)
+        with patch.dict(self.api, VOICE_HOME=home), patch("subprocess.run", side_effect=[
+                Mock(returncode=0, stdout="session/opwidth\nmain\n"),
+                Mock(returncode=0, stdout=b"Merge opwidth.")]) as run:
+            with self.assertRaisesRegex(s.SessionError, "occupant changed"):
+                self.ask("dictate", audio=data, **dict(target, session="wrong"))
+            for invalid in ("not base64!", "AAAA", data+"="*3000000):
+                with self.assertRaises(s.SessionError):
+                    self.ask("dictate", audio=invalid, **target)
+            self.assertEqual(self.ask("dictate", audio=data, draft="MLIR and spire-hdl", **target),
+                             dict(text="Merge opwidth."))
+            hints, sent = run.call_args.kwargs["input"].split(b"\n", 1)
+            self.assertEqual(sent, pcm)
+            for term in (b"MLIR", b"spire-hdl", b"opwidth"):
+                self.assertIn(term, hints)
+            self.assertNotIn(b"review changes", hints)
+            self.assertNotIn("MLIR", str(run.call_args.args))
+            self.assertEqual(run.call_args.kwargs["env"]["HF_HUB_OFFLINE"], "1")
+            self.assertFalse(any(c[:2] == ("agent", "prompt") for c in self.calls))
+
     def test_input_close_and_launch_guards(self):
         self.panes[0] = pane(1)
         target = dict(pane="w1:p1", terminal="term_1", session="", agent="")

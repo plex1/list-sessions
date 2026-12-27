@@ -27,6 +27,44 @@ public class SessionUiTest {
     }
     @After public void close(){ui.io.shutdownNow();}
 
+    @Test public void workingAgentHasSeparateStopSendAndQueueControls() throws Exception {
+        pane.put("status","working");
+        ui.terminal(pane,"coding");
+        ui.controls.refresh(pane,ui.obj("count",2));
+        assertEquals("Send now",ui.sendButton.getText().toString());
+        assertEquals(View.VISIBLE,ui.controls.stop.getVisibility());
+        assertEquals(View.VISIBLE,ui.controls.enqueue.getVisibility());
+        assertEquals("2",ui.controls.pending.getText().toString());
+        ui.composer.setText("keep this draft");
+        ui.controls.stop.performClick();
+        android.app.AlertDialog confirm=org.robolectric.shadows.ShadowAlertDialog.getLatestAlertDialog();
+        assertTrue(confirm.isShowing());
+        confirm.dismiss();
+        assertEquals("keep this draft",ui.value(ui.composer));
+        pane.put("status","blocked");
+        ui.controls.refresh(pane,ui.obj("count",1,"error","paused"));
+        assertEquals(View.GONE,ui.controls.stop.getVisibility());
+        assertEquals("! 1",ui.controls.pending.getText().toString());
+        ui.send(false);
+        assertEquals("live",ui.reader.requested);
+        assertEquals("keep this draft",ui.value(ui.composer));
+        ui.controls.refresh(pane.put("agent","").put("session",""),null);
+        assertEquals(View.GONE,ui.controls.enqueue.getVisibility());
+        assertEquals(View.GONE,ui.controls.pending.getVisibility());
+    }
+
+    @Test public void dictationInsertsAtCursorAndKeepsEditsMadeDuringTranscription(){
+        ui.terminal(pane,"coding");
+        ui.composer.setText("Merge now");
+        Dictation.insert(ui.composer,"Merge now",5," opwidth ");
+        assertEquals("Merge opwidth now",ui.value(ui.composer));
+        ui.composer.append(" and");
+        Dictation.insert(ui.composer,"Merge opwidth now",5,"run tests");
+        assertEquals("Merge opwidth now and run tests",ui.value(ui.composer));
+        assertFalse(ui.voice.recording());
+        assertFalse(ui.busy);
+    }
+
     @Test public void recentDirectoriesAreMostRecentFirstAndPerHost(){
         ui.prefs.edit().putString("dir/"+ui.address,"/legacy").apply();
         assertEquals("/legacy",ui.directoryHistory().optString(0));

@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 """Private stdio companion for the Sessions Android client. Run through SSH."""
+import base64
 import hashlib
 import json
 import os
+import re
 import runpy
 import shlex
 import subprocess
 import sys
+import time
 import uuid
 from collections import deque
 from pathlib import Path
@@ -86,9 +89,216 @@ def target(p):
 
 def checked_pane(req):
     p = h("pane", "get", required(req, "pane"))["pane"]
-    if p["terminal_id"] != required(req, "terminal") or p["workspace_id"] != req.get("workspace"):
+    if (p["pane_id"] != req["pane"] or p["terminal_id"] != required(req, "terminal")
+            or p["workspace_id"] != req.get("workspace")):
         raise Error("Terminal changed. Select it again.")
     return p
+
+
+def check_occupant(req, p):
+    live = pane_info(p)
+    if req.get("agent") != live["agent"] or req.get("session") != live["session"]:
+        raise Error("Pane occupant changed. Check the terminal before sending.")
+    return live
+
+
+def message_text(req):
+    text = required(req, "text", 16000)
+    if any(ord(c) < 32 and c != "\n" for c in text):
+        raise Error("Unsupported control characters.")
+    return text
+
+
+def queue_path(identity):
+    key = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+    return s.state_dir() / "mobile-queue" / (key + ".json")
+
+
+def queue_identity(live):
+    return dict(workspace=live["workspace"], terminal=live["terminal"], pane=live["id"],
+                agent=live["agent"], session=live["session"])
+
+
+def load_queue(path):
+    try:
+        job = json.loads(path.read_text())
+    except FileNotFoundError:
+        return {}
+    if job.get("worker"):
+        try:
+            os.kill(job["pid"], 0)
+        except ProcessLookupError:
+            job.pop("worker")
+            job["error"] = "Queue worker stopped. Check the conversation before resuming."
+    return job
+
+
+def queue_info(job, full=False):
+    result = dict(count=len(job.get("items", [])), error=job.get("error", ""))
+    if full:
+        result["items"] = job.get("items", [])
+    return result
+
+
+def change_queue(live, req):
+    if live["agent"] not in s.AGENTS or not live["session"]:
+        raise Error("Queue needs a confirmed Claude or Codex session. Check Live or try Send now.")
+    identity = queue_identity(live)
+    path = queue_path(identity)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with s.job_lock(path):
+        job = load_queue(path) or dict(target=identity, items=[])
+        if req["op"] == "queue-list":
+            return queue_info(job, True)
+        if req["op"] == "unqueue":
+            item_id = required(req, "item")
+            item = selected(job["items"], "id", item_id)
+            job["items"].remove(item)
+        elif req["op"] == "enqueue":
+            if job.get("error"):
+                raise Error("Check the paused queue first.")
+            if len(job["items"]) >= 20:
+                raise Error("Queue is full (20 messages).")
+            job["items"].append(dict(id=uuid.uuid4().hex, text=message_text(req)))
+        elif not job.get("error"):
+            raise Error("Queue is not paused.")
+        else:
+            job.pop("error")
+        if not job["items"]:
+            path.unlink(missing_ok=True)
+        else:
+            if not job.get("worker") and not job.get("error"):
+                token = uuid.uuid4().hex
+                # The child takes the same lock before reading the committed job.
+                worker = subprocess.Popen(
+                    [sys.executable, str(Path(__file__).resolve()), "--queue-worker", path.stem, token],
+                    start_new_session=True, stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                job.update(worker=token, pid=worker.pid)
+            s.save_job(path, job)
+        return queue_info(job)
+
+
+def queue_step(path, token, since, now):
+    """One FIFO transition. Never replay a message after uncertain delivery."""
+    with s.job_lock(path):
+        job = load_queue(path)
+        if job.get("worker") != token:
+            return False, None
+        try:
+            req = job["target"]
+            live = check_occupant(req, checked_pane(req))
+            if live["status"] not in ("idle", "done"):
+                return True, None
+            if since is None or now - since < s.IDLE_SECONDS:
+                return True, now if since is None else since
+            # Persist the uncertainty before calling Herdr. Never auto-retry the
+            # head item if the worker exits after Herdr accepted the input.
+            job["sending"] = True
+            s.save_job(path, job)
+            h("agent", "prompt", live["id"], job["items"][0]["text"],
+              "--wait", "--until", "working", "--until", "blocked", "--timeout", "7000", timeout=9)
+            job["items"].pop(0)
+            if not job["items"]:
+                path.unlink()
+                return False, None
+            job.pop("sending")
+            s.save_job(path, job)
+            return True, None
+        except (Error, OSError, ValueError, KeyError, TypeError):
+            job.pop("worker", None)
+            if job.pop("sending", False):
+                job["error"] = "Delivery uncertain. Check the conversation before retrying."
+            else:
+                job["error"] = "Queue paused. Check the original tab and session before resuming."
+            s.save_job(path, job)
+            return False, None
+
+
+def run_queue(key, token):
+    if not re.fullmatch("[a-f0-9]{64}", key):
+        return
+    path = s.state_dir() / "mobile-queue" / (key + ".json")
+    since = None
+    while True:
+        more, since = queue_step(path, token, since, time.monotonic())
+        if not more:
+            break
+        time.sleep(1)
+
+
+VOICE_HOME = Path.home() / ".local/share/list-sessions/voice"
+MAX_AUDIO = 60 * 16000 * 2  # mono PCM16, little endian
+
+
+def voice_terms(live, messages, draft):
+    """Prefer project identifiers and recent terminology over ordinary prose."""
+    terms = {}
+
+    def add(word):
+        if re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_.+-]{1,38}", word):
+            terms.setdefault(word.lower(), word)
+
+    cwd = Path(live["cwd"])
+    if cwd.is_absolute():
+        add(cwd.name)
+        try:
+            branches = subprocess.run(["git", "for-each-ref", "--sort=-committerdate", "--count=10",
+                                       "--format=%(refname:short)", "refs/heads"],
+                                      cwd=cwd, capture_output=True, text=True, timeout=2)
+            if not branches.returncode:
+                for name in branches.stdout.splitlines():
+                    add(name.split("/")[-1])
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            pass
+    for link in s.load_links().values():
+        if any(link[k]["id"] == live["session"] for k in ("parent", "main", "child")):
+            add(link["name"])
+    for text in [draft] + [m["text"] for m in reversed(messages[-8:])]:
+        for word in re.findall(r"\b[A-Za-z][\w.+-]*\b", text[-3200:]):
+            if re.search(r"[A-Z0-9_.+-]", word[1:]):
+                add(word)
+    return ", ".join(list(terms.values())[:36])[:380]
+
+
+def dictate(req, live, conversation):
+    audio = required(req, "audio", MAX_AUDIO * 4 // 3)
+    try:
+        data = base64.b64decode(audio, altchars=b"-_", validate=True)
+    except ValueError:
+        raise Error("Invalid audio.")
+    if len(data) < 8000 or len(data) % 2 or len(data) > MAX_AUDIO:
+        raise Error("Record between a quarter second and one minute.")
+    python = VOICE_HOME / "venv/bin/python"
+    if not python.is_file() or not (VOICE_HOME / "small/model.bin").is_file():
+        raise Error("Install the optional Whisper model on the SSH host. See the Android README.")
+    hints = voice_terms(live, conversation.read(live), str(req.get("draft", ""))[-500:])
+    try:
+        proc = subprocess.run([str(python), "-I", str(Path(__file__).resolve()), "--voice-worker"],
+                              input=hints.encode() + b"\n" + data, capture_output=True, timeout=90,
+                              env=dict(os.environ, OPENBLAS_NUM_THREADS="1", OMP_NUM_THREADS="6",
+                                       HF_HUB_OFFLINE="1"))
+    except subprocess.TimeoutExpired:
+        raise Error("Transcription timed out. Try a shorter recording.")
+    if proc.returncode:
+        raise Error("Whisper could not transcribe the recording. Check the host installation.")
+    text = proc.stdout.decode().strip()
+    if not text:
+        raise Error("No speech detected. Try recording again.")
+    return dict(text=text)
+
+
+def voice_worker():
+    import numpy as np
+    from faster_whisper import WhisperModel
+    hints = sys.stdin.buffer.readline().decode().strip()
+    samples = np.frombuffer(sys.stdin.buffer.read(MAX_AUDIO), dtype="<i2").astype(np.float32) / 32768
+    model = WhisperModel(str(VOICE_HOME / "small"), device="cpu", compute_type="int8",
+                         cpu_threads=6, local_files_only=True)
+    segments, _ = model.transcribe(samples, beam_size=2, hotwords=hints or None,
+                                   vad_filter=True, vad_parameters={"min_silence_duration_ms": 500})
+    print("".join(segment.text for segment in segments).strip())
+
 
 
 def conversation_line(agent, row):
@@ -194,6 +404,7 @@ class Conversation:
 def snapshot(p, req, conversation):
     tab = h("tab", "get", p["tab_id"])["tab"]
     result = dict(pane=pane_info(p), name=tab.get("label") or "")
+    result["queue"] = queue_info(load_queue(queue_path(queue_identity(result["pane"]))))
     view = req.get("view")
     if view in ("chat", "auto") and (view == "chat" or result["pane"]["status"] != "blocked"):
         messages = conversation.read(result["pane"])
@@ -343,7 +554,8 @@ class Bridge:
             if commands[kind]:
                 h("pane", "run", pane["pane_id"], commands[kind])
             return dict(target(pane), cwd=cwd)
-        if op in ("read", "send", "key", "rename", "close", "split", "focus"):
+        if op in ("read", "send", "key", "rename", "close", "split", "focus", "stop", "dictate",
+                  "enqueue", "unqueue", "queue-list", "queue-resume"):
             p = checked_pane(req)
             pid, tid = p["pane_id"], p["tab_id"]
             if op == "read":
@@ -359,9 +571,16 @@ class Bridge:
                 return {}
             if op == "split":
                 return target(h("pane", "split", pid, "--direction", "right", "--no-focus")["pane"])
-            live = pane_info(p)
-            if req.get("agent") != live["agent"] or req.get("session") != live["session"]:
-                raise Error("Pane occupant changed. Check the terminal before sending.")
+            live = check_occupant(req, p)
+            if op == "dictate":
+                return dictate(req, live, self.conversation)
+            if op in ("enqueue", "unqueue", "queue-list", "queue-resume"):
+                return change_queue(live, req)
+            if op == "stop":
+                if live["agent"] not in s.AGENTS or live["status"] != "working":
+                    raise Error("The agent is no longer working. Refresh the tab.")
+                h("pane", "send-keys", pid, "escape")
+                return {}
             if op == "close":
                 if req.get("confirm") != pid:
                     raise Error("Confirm closing the selected pane.")
@@ -373,13 +592,11 @@ class Bridge:
                     raise Error("Unsupported key")
                 h("pane", "send-keys", pid, key)
             else:
-                text = required(req, "text", 16000)
-                if any(ord(c) < 32 and c != "\n" for c in text):
-                    raise Error("Unsupported control characters.")
+                text = message_text(req)
                 if req.get("paste"):
                     h("pane", "send-text", pid, text)
                 elif live["agent"]:
-                    if live["status"] not in ("idle", "done"):
+                    if live["status"] not in ("idle", "done", "working"):
                         raise Error("Agent isn't ready. Use the key bar for a prompt or choose Paste.")
                     h("agent", "prompt", pid, text)
                 else:
@@ -452,13 +669,21 @@ def serve():
     os.environ["HERDR_ENV"] = "1"
     for raw in sys.stdin.buffer:
         try:
-            if len(raw) > 128000:
+            if len(raw) > 3000000:
                 raise Error("Request too large")
-            response = dict(result=bridge.request(json.loads(raw)))
+            req = json.loads(raw)
+            if len(raw) > 128000 and (not isinstance(req, dict) or req.get("op") != "dictate"):
+                raise Error("Request too large")
+            response = dict(result=bridge.request(req))
         except (OSError, ValueError, KeyError, TypeError, RuntimeError, Error, subprocess.TimeoutExpired) as exc:
             response = dict(error=str(exc)[:512] or "Request failed")
         print(json.dumps(response, ensure_ascii=True), flush=True)
 
 
 if __name__ == "__main__":
-    serve()
+    if sys.argv[1:] == ["--voice-worker"]:
+        voice_worker()
+    elif len(sys.argv) == 4 and sys.argv[1] == "--queue-worker":
+        run_queue(*sys.argv[2:])
+    else:
+        serve()

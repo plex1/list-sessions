@@ -30,6 +30,9 @@ public class MainActivity extends Ui {
     LinearLayout list;
     TextView state, caption, terminalTitle;
     EditText composer;
+    TextView sendButton;
+    Dictation voice;
+    AgentControls controls;
     DraftStore drafts;
     String draftId;
     boolean draftChanged, draftWarning;
@@ -56,9 +59,15 @@ public class MainActivity extends Ui {
         handler.post(tick);
     }
     public void onPause(){
+        if(voice!=null)voice.discard();
         saveDraft();
         saveLocation();
         active=false;handler.removeCallbacks(tick);super.onPause();
+    }
+    @Override public void onRequestPermissionsResult(int code,String[] permissions,int[] grants){
+        super.onRequestPermissionsResult(code,permissions,grants);
+        if(code==Dictation.PERMISSION && voice!=null)
+            voice.permission(grants.length>0 && grants[0]==android.content.pm.PackageManager.PERMISSION_GRANTED);
     }
     public void onDestroy(){ disconnect();io.shutdownNow();super.onDestroy(); }
     public void onBackPressed(){
@@ -74,6 +83,8 @@ public class MainActivity extends Ui {
         busy=false;polling=false;
     }
     void clear(String name) {
+        if(voice!=null)voice.discard();
+        voice=null;controls=null;sendButton=null;
         screen++;
         restoreScroll=-1;
         saveDraft();draftId=null;
@@ -477,6 +488,7 @@ public class MainActivity extends Ui {
             target.optString("terminal"),target.optString("id",target.optString("pane")),
             target.optString("agent"),target.optString("session"))).toString();
         if(next.equals(draftId))return;
+        if(voice!=null)voice.discard();
         saveDraft();
         draftId=next;
         composer.setText(drafts.load(next));
@@ -529,9 +541,14 @@ public class MainActivity extends Ui {
         composer.setEnabled(pane.has("id"));
         if(pane.has("id"))bindDraft(pane);
         observe(composer,text->draftChanged=true);
+        LinearLayout tools=box(true);pad(tools,8,1);
+        voice=new Dictation(this,tools);
+        controls=new AgentControls(this,tools);
+        page.addView(tools);
         compose.addView(composer,flex());gap(compose,6);
-        compose.addView(button("Paste",DIM,CARD,()->send(true)));gap(compose,5);
-        compose.addView(button("Send",BG,GREEN,()->send(false)));page.addView(compose);
+        sendButton=button("Send",BG,GREEN,()->send(false));
+        compose.addView(sendButton);page.addView(compose);
+        controls.refresh(pane,null);
         saveLocation();read();
     }
     JSONObject terminalRequest(String op,Object... kv){
@@ -548,7 +565,8 @@ public class MainActivity extends Ui {
         poll(terminalRequest("read","view",mode,"version",reader.version,"history",mode.equals("history")),r->{
             if(!mode.equals(reader.requested)){read();return;}
             pane=r.optJSONObject("pane");
-            bindDraft(pane);composer.setEnabled(true);
+            bindDraft(pane);composer.setEnabled(!voice.recording());
+            controls.refresh(pane,r.optJSONObject("queue"));
             if(!r.optString("name").isEmpty()){
                 terminalName=r.optString("name");terminalTitle.setText(terminalName);
             }
@@ -570,6 +588,10 @@ public class MainActivity extends Ui {
     }
     void send(boolean paste){
         if(!pane.has("id")||value(composer).isEmpty())return;
+        if(!paste && "blocked".equals(pane.optString("status")) && !pane.optString("agent").isEmpty()){
+            toast("Answer the prompt in Live or queue this message for later.");
+            reader.select("live");return;
+        }
         String text=composer.getText().toString(),id=draftId;
         JSONObject q=terminalRequest("send","text",text,"paste",paste);
         exchange(q,r->{

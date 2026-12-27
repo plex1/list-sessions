@@ -14,8 +14,9 @@ import java.security.PrivateKey;
 import java.security.Signature;
 import java.security.interfaces.RSAPublicKey;
 
-/** One SSH exec channel. Each request has a single response. Never replay input on failure. */
+/** One SSH session. Each request has a single response. Never replay input on failure. */
 final class Connection {
+    private static final String HELPER = "exec \"$HOME/.local/bin/list-sessions-mobile\"";
     private volatile Session ssh;
     private BufferedReader input;
     private BufferedWriter output;
@@ -118,7 +119,7 @@ final class Connection {
         ssh.setServerAliveInterval(15000);
         ssh.setServerAliveCountMax(3);
         ChannelExec channel = (ChannelExec) ssh.openChannel("exec");
-        channel.setCommand("exec \"$HOME/.local/bin/list-sessions-mobile\"");
+        channel.setCommand(HELPER);
         input = new BufferedReader(new InputStreamReader(channel.getInputStream(), StandardCharsets.UTF_8));
         output = new BufferedWriter(new OutputStreamWriter(channel.getOutputStream(), StandardCharsets.UTF_8));
         channel.connect(12000);
@@ -128,6 +129,27 @@ final class Connection {
         output.write(q.toString());
         output.newLine();
         output.flush();
+        return response(input);
+    }
+
+    // Upload/transcribe independently of the control channel and its polling deadline.
+    JSONObject dictate(JSONObject q) throws Exception {
+        ChannelExec channel = (ChannelExec) ssh.openChannel("exec");
+        try {
+            channel.setCommand(HELPER);
+            BufferedReader voice = new BufferedReader(new InputStreamReader(channel.getInputStream(), StandardCharsets.UTF_8));
+            OutputStream upload = channel.getOutputStream();
+            channel.connect(12000);
+            upload.write(q.toString().getBytes(StandardCharsets.UTF_8));
+            upload.write('\n');
+            upload.flush();
+            return response(voice);
+        } finally {
+            channel.disconnect();
+        }
+    }
+
+    private static JSONObject response(BufferedReader input) throws Exception {
         String line = input.readLine();
         if (line == null) throw new IOException("Helper disconnected. Check ~/.local/bin/list-sessions-mobile and Herdr.");
         JSONObject reply = new JSONObject(line);
