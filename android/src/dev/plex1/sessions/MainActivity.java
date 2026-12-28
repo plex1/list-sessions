@@ -35,6 +35,7 @@ public class MainActivity extends Ui {
     TextView sendButton;
     Dictation voice;
     AgentControls controls;
+    LiveTyping typing;
     DraftStore drafts;
     String draftId;
     boolean draftChanged, draftWarning;
@@ -45,7 +46,7 @@ public class MainActivity extends Ui {
                 if(current.equals("terminal")) read();
                 if(current.equals("tree")) updateBadges();
             }
-            if(active) handler.postDelayed(this,current.equals("terminal")?1700:4200);
+            if(active) handler.postDelayed(this,typing!=null && typing.enabled?350:current.equals("terminal")?1700:4200);
         }
     };
 
@@ -63,6 +64,7 @@ public class MainActivity extends Ui {
         handler.post(tick);
     }
     public void onPause(){
+        if(typing!=null)typing.cancel();
         if(voice!=null)voice.discard();
         saveDraft();
         saveLocation();
@@ -83,7 +85,8 @@ public class MainActivity extends Ui {
         disconnect();io.shutdownNow();images.shutdownNow();super.onDestroy();
     }
     public void onBackPressed(){
-        if(current.equals("terminal")) { if(lastPage.equals("tree")) tree();else home(); }
+        if(typing!=null && typing.enabled)typing.done();
+        else if(current.equals("terminal")) { if(lastPage.equals("tree")) tree();else home(); }
         else if(current.equals("tree") || current.equals("stats"))home();
         else if(current.equals("login") && connection!=null)cancelLogin();
         else super.onBackPressed();
@@ -95,6 +98,8 @@ public class MainActivity extends Ui {
         busy=false;polling=false;
     }
     void clear(String name) {
+        if(typing!=null)typing.cancel();
+        typing=null;
         files.reset();
         if(reader!=null)reader.typesetter.close();
         if(voice!=null)voice.discard();
@@ -330,6 +335,7 @@ public class MainActivity extends Ui {
                     if(c!=connection)return;
                     if(background)polling=false;else busy=false;
                     if(token==screen){
+                        if(req.optString("op").equals("type") && typing!=null)typing.cancel();
                         if(req.optString("op").equals("directories")){
                             // Older helpers can still launch typed paths and phone history.
                             JSONArray recent=req.optJSONArray("recent");
@@ -502,6 +508,10 @@ public class MainActivity extends Ui {
             target.optString("terminal"),target.optString("id",target.optString("pane")),
             target.optString("agent"),target.optString("session"))).toString();
         if(next.equals(draftId))return;
+        if(typing!=null && typing.enabled){
+            typing.cancel();
+            toast("Terminal changed. Live typing stopped.");
+        }
         files.reset();
         if(voice!=null)voice.discard();
         saveDraft();
@@ -535,8 +545,8 @@ public class MainActivity extends Ui {
         bar.addView(button("•••",TEXT,CARD,this::paneMenu));page.addView(bar);
         HorizontalScrollView hs=new HorizontalScrollView(this);
         hs.setHorizontalScrollBarEnabled(false);LinearLayout strip=box(true);pad(strip,6,5);
-        String[] names={"Enter","↑","↓","←","→","Esc","Tab","⌫","Space","Ctrl+C","Ctrl+D","PgUp","PgDn","t","d","P","b","f","n","s","m","a","u","r","q","y"};
-        String[] keys={"enter","up","down","left","right","escape","tab","backspace","space","ctrl-c","ctrl-d","pageup","pagedown","t","d","P","b","f","n","s","m","a","u","r","q","y"};
+        String[] names={"Enter","↑","↓","←","→","Esc","Tab","⌫","Space","Ctrl+C","Ctrl+D","PgUp","PgDn","Home","End","Del","Shift+Tab","t","d","P","b","f","n","s","m","a","u","r","q","y"};
+        String[] keys={"enter","up","down","left","right","escape","tab","backspace","space","ctrl-c","ctrl-d","pageup","pagedown","home","end","delete","shift-tab","t","d","P","b","f","n","s","m","a","u","r","q","y"};
         for(int i=0;i<keys.length;i++){
             final String key=keys[i];
             TextView b=button(names[i],i==0?GREEN:TEXT,CARD,()->{
@@ -560,6 +570,7 @@ public class MainActivity extends Ui {
         voice=new Dictation(this,tools);
         controls=new AgentControls(this,tools);
         page.addView(tools);
+        typing=new LiveTyping(this,tools,compose);
         compose.addView(composer,flex());gap(compose,6);
         sendButton=button("Send",BG,GREEN,()->send(false));
         compose.addView(sendButton);page.addView(compose);
@@ -594,6 +605,7 @@ public class MainActivity extends Ui {
     }
     void sendKey(String key){
         if(!pane.has("id"))return;
+        if(typing!=null && typing.enabled){typing.key(key);return;}
         call(terminalRequest("key","key",key),r->afterInput());
     }
     void afterInput(){

@@ -152,6 +152,26 @@ launches an agent. Check the pane before repeating an interrupted action.
   An existing idle parent can receive the review in its own tab.
   **Reparent…** previews the new destination and requires confirmation.
 
+### Type directly in a terminal
+
+Tap **Type** beside the message box in any tab. The screen switches to
+**Live** and the keyboard sends keystrokes straight to the foreground
+program. This works in shells, editors, terminal menus and coding agents.
+Your message draft stays separate.
+
+For example, to change a model in Codex or Claude Code, type `/model`,
+press **Enter**, move with **↑** and **↓**, then press **Enter** to select
+or **Esc** to cancel. Tap **Done** to return to your previous view. **Done**
+doesn't send Enter or clear anything you typed in the terminal.
+
+Swipe the key strip sideways for Tab, Home, End, Delete and more. Tap
+**Ctrl** followed by a letter for a shortcut such as Ctrl+L. A physical
+keyboard works too. Use **Paste** from the message box for multiline text.
+
+Switching tabs or leaving the app stops live typing and discards unsent
+keys. Keys already sent can still take effect. After a disconnect, check
+the terminal before continuing. The app never replays input on reconnect.
+
 ### Send now, stop or queue
 
 Open a Claude or Codex tab. Use the controls above the message box.

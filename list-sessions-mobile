@@ -24,6 +24,39 @@ h = s.herdr
 Error = s.SessionError
 KEYS = {"enter", "up", "down", "left", "right", "escape", "tab", "backspace", "ctrl-c",
         "ctrl-d", "space", "pageup", "pagedown", "y", "n", "q", "t", "d", "P", "a", "m", "b", "s", "f", "u", "r"}
+# Herdr encodes logical keys according to the pane's terminal modes. These
+# additional keys aren't named by its CLI, so send their VT sequences instead.
+VT_KEYS = {"home": "\x1b[H", "end": "\x1b[F", "insert": "\x1b[2~", "delete": "\x1b[3~",
+           "pageup": "\x1b[5~", "pagedown": "\x1b[6~",
+           **{f"f{i}": "\x1bO" + c for i, c in enumerate("PQRS", 1)},
+           **{f"f{i}": f"\x1b[{n}~" for i, n in enumerate((15, 17, 18, 19, 20, 21, 23, 24), 5)}}
+
+
+def write_keys(pid, keys):
+    """Validate a whole batch before writing. Never run a command or add Enter."""
+    if not isinstance(keys, list) or not 1 <= len(keys) <= 128:
+        raise Error("Invalid key batch.")
+    groups = []
+    for key in keys:
+        if not isinstance(key, str):
+            raise Error("Invalid key.")
+        op = "send-keys"
+        if key in VT_KEYS:
+            op, key = "send-text", VT_KEYS[key]
+        elif key == " ":
+            key = "space"
+        elif re.fullmatch(r"ctrl-[a-z]|shift-tab", key):
+            key = key.replace("-", "+")
+        elif key not in KEYS and not (len(key) == 1 and key.isprintable()):
+            raise Error("Unsupported key")
+        if not groups or groups[-1][0] != op:
+            groups.append((op, []))
+        groups[-1][1].append(key)
+    for op, values in groups:
+        if op == "send-text":
+            h("pane", op, pid, "".join(values))
+        else:
+            h("pane", op, pid, *values)
 
 
 def required(request, name, limit=256):
@@ -524,20 +557,23 @@ def snapshot(p, req, conversation):
             if req.get("version") != version:
                 result["messages"] = messages
             return result
-    history = req.get("history") or view == "history"
-    args = ["herdr", "pane", "read", p["pane_id"], "--raw", "--source",
+    result["text"] = terminal_screen(p["pane_id"], bool(view), req.get("history") or view == "history")
+    return result
+
+
+def terminal_screen(pid, ansi=True, history=False):
+    args = ["herdr", "pane", "read", pid, "--raw", "--source",
             "recent" if history else "visible"]
     if history:
         args.extend(["--lines", "400"])
-    if view:
+    if ansi:
         args.append("--ansi")
     raw = subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True, timeout=6)
-    if raw.returncode and view:
+    if raw.returncode and ansi:
         raw = subprocess.run(args[:-1], stdin=subprocess.DEVNULL, capture_output=True, timeout=6)
     if raw.returncode:
         raise Error("Unable to read the selected pane.")
-    result["text"] = raw.stdout[-180000:].decode("utf-8", "replace").rstrip()
-    return result
+    return raw.stdout[-180000:].decode("utf-8", "replace").rstrip()
 
 
 def directory(req):
@@ -664,7 +700,7 @@ class Bridge:
             if commands[kind]:
                 h("pane", "run", pane["pane_id"], commands[kind])
             return dict(target(pane), cwd=cwd)
-        if op in ("read", "send", "key", "rename", "close", "split", "focus", "stop", "dictate", "image",
+        if op in ("read", "send", "key", "type", "rename", "close", "split", "focus", "stop", "dictate", "image",
                   "enqueue", "unqueue", "queue-list", "queue-resume"):
             p = checked_pane(req)
             pid, tid = p["pane_id"], p["tab_id"]
@@ -682,6 +718,11 @@ class Bridge:
             if op == "split":
                 return target(h("pane", "split", pid, "--direction", "right", "--no-focus")["pane"])
             live = check_occupant(req, p)
+            if op == "type":
+                write_keys(pid, req.get("keys"))
+                # Include the first redraw in the same SSH round trip.
+                time.sleep(0.035)
+                return dict(text=terminal_screen(pid))
             if op == "image":
                 return chat_image(req, live, self.conversation)
             if op == "dictate":
@@ -700,9 +741,9 @@ class Bridge:
                 return {}
             if op == "key":
                 key = required(req, "key")
-                if key not in KEYS:
+                if key not in KEYS and key not in VT_KEYS and key != "shift-tab":
                     raise Error("Unsupported key")
-                h("pane", "send-keys", pid, key)
+                write_keys(pid, [key])
             else:
                 text = message_text(req)
                 if req.get("paste"):

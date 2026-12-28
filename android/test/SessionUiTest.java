@@ -27,6 +27,84 @@ public class SessionUiTest {
     }
     @After public void close(){ui.files.close();ui.io.shutdownNow();ui.images.shutdownNow();}
 
+    public static class TypingActivity extends MainActivity {
+        final java.util.List<JSONObject> sent=new java.util.ArrayList<>();
+        java.util.function.Consumer<JSONObject> reply;
+        @Override void poll(JSONObject req,java.util.function.Consumer<JSONObject> done){}
+        @Override void call(JSONObject req,java.util.function.Consumer<JSONObject> done){
+            assertNull(reply);
+            sent.add(req);reply=done;
+        }
+        void ack(){
+            java.util.function.Consumer<JSONObject> callback=reply;
+            reply=null;
+            callback.accept(obj("text","Model menu"));
+        }
+    }
+    TypingActivity openTyping(){
+        close();
+        TypingActivity phone=Robolectric.buildActivity(TypingActivity.class).create().get();
+        ui=phone;
+        ui.address="user@machine";ui.workspace="w1";ui.connection=new Connection();
+        ui.terminal(pane,"Test");
+        ui.composer.setText("My draft");
+        ui.typing.start();
+        return phone;
+    }
+    void flushKeys(){
+        Shadows.shadowOf(android.os.Looper.getMainLooper()).idleFor(25,java.util.concurrent.TimeUnit.MILLISECONDS);
+    }
+    @Test public void terminalTypingOrdersImeAndToolbarEventsWithoutSubmittingDraft() throws Exception {
+        TypingActivity phone=openTyping();
+        assertEquals("live",ui.reader.requested);
+        android.view.inputmethod.InputConnection ime=ui.typing.keyboard.onCreateInputConnection(
+            new android.view.inputmethod.EditorInfo());
+        ime.commitText("/",1);
+        ime.setComposingText("m",1);
+        ime.setComposingText("mod",1);
+        ime.commitText("model",1);
+        flushKeys();
+        assertEquals(1,phone.sent.size());
+        JSONObject first=phone.sent.get(0);
+        assertEquals("type",first.getString("op"));
+        assertEquals("p1",first.getString("pane"));
+        assertEquals("abc",first.getString("session"));
+        assertEquals(new JSONArray("[\"/\",\"m\",\"o\",\"d\",\"e\",\"l\"]").toString(),first.getJSONArray("keys").toString());
+        ime.performEditorAction(android.view.inputmethod.EditorInfo.IME_ACTION_NONE);
+        ui.sendKey("down");
+        ime.sendKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN,KeyEvent.KEYCODE_DPAD_UP));
+        ui.sendKey("escape");
+        ui.typing.done();
+        assertFalse(ime.commitText("x",1));
+        assertEquals(1,phone.sent.size());
+        phone.ack();
+        assertEquals("[\"enter\"]",phone.sent.get(1).getJSONArray("keys").toString());
+        phone.ack();
+        assertEquals("[\"down\",\"up\",\"escape\"]",phone.sent.get(2).getJSONArray("keys").toString());
+        phone.ack();
+        assertFalse(ui.typing.enabled);
+        assertEquals("auto",ui.reader.requested);
+        assertEquals("My draft",ui.composer.getText().toString());
+    }
+    @Test public void terminalTypingDropsPendingAndStaleKeysWhenSessionChanges() throws Exception {
+        TypingActivity phone=openTyping();
+        android.view.inputmethod.InputConnection ime=ui.typing.keyboard.onCreateInputConnection(
+            new android.view.inputmethod.EditorInfo());
+        assertFalse(ime.commitText("a\nb",1));
+        ime.setComposingText("a😀",1);
+        ime.deleteSurroundingText(2,0);
+        ime.commitText("ab",1);
+        flushKeys();
+        assertEquals("[\"a\",\"😀\",\"backspace\",\"b\"]",phone.sent.get(0).getJSONArray("keys").toString());
+        ui.sendKey("enter");
+        ui.bindDraft(new JSONObject(pane.toString()).put("session","other"));
+        assertFalse(ui.typing.enabled);
+        assertFalse(ime.commitText("x",1));
+        phone.ack();
+        flushKeys();
+        assertEquals(1,phone.sent.size());
+    }
+
     @GraphicsMode(GraphicsMode.Mode.NATIVE)
     @Test public void fileActionsAreSeparateFromBrowserLinksAndCode(){
         ui.terminal(pane,"Proofstream");

@@ -67,6 +67,7 @@ final class SessionReader {
         return v;
     }
     void select(String mode){
+        if(ui.typing!=null && ui.typing.enabled && !mode.equals("live"))ui.typing.cancel();
         requested=mode;
         restoreY=-1;
         ui.saveLocation();

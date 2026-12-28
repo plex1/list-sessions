@@ -376,6 +376,39 @@ class MobileTests(SessionFixture):
         with self.assertRaisesRegex(s.SessionError, "Terminal changed"):
             self.ask("read", **target)
 
+    def test_live_typing_preserves_order_and_never_implies_enter(self):
+        for agent,status in [("codex","working"),("claude","blocked"),("","unknown")]:
+            with self.subTest(agent=agent):
+                self.panes[0] = pane(1, dict(self.parent,agent=agent) if agent else None,status)
+                target = dict(pane="w1:p1",terminal="term_1",session=self.parent["id"] if agent else "",agent=agent)
+                self.calls.clear()
+                with patch.dict(self.api,terminal_screen=lambda pid:"model picker"):
+                    result=self.ask("type",keys=list("/model"),**target)
+                    self.assertEqual(result,{"text":"model picker"})
+                    self.assertEqual(self.calls, [("pane","get","w1:p1"),
+                        ("pane","send-keys","w1:p1","/","m","o","d","e","l")])
+                    self.ask("type",keys=["down","up","enter","escape"],**target)
+                    self.assertEqual(self.calls[-1],("pane","send-keys","w1:p1","down","up","enter","escape"))
+                    self.ask("type",keys=["é"," ","🙂","ctrl-a","shift-tab","home","delete","end","X"],**target)
+                    self.assertEqual(self.calls[-3:],[
+                        ("pane","send-keys","w1:p1","é","space","🙂","ctrl+a","shift+tab"),
+                        ("pane","send-text","w1:p1","\x1b[H\x1b[3~\x1b[F"),
+                        ("pane","send-keys","w1:p1","X")])
+                self.ask("key",key="ctrl-c",**target)
+                self.assertEqual(self.calls[-1],("pane","send-keys","w1:p1","ctrl+c"))
+                self.ask("key",key="pageup",**target)
+                self.assertEqual(self.calls[-1],("pane","send-text","w1:p1","\x1b[5~"))
+
+    def test_live_typing_rejects_changed_target_and_invalid_batch_before_writing(self):
+        target=dict(pane="w1:p1",terminal="term_1",session=self.parent["id"],agent="claude")
+        for keys in ([],["x"]*129,["enter","\n"],["a","bad-key"],["\x1b"],[""],"hello",[1]):
+            with self.subTest(keys=keys),self.assertRaises(s.SessionError):
+                self.ask("type",keys=keys,**target)
+        for changed in (dict(session="other"),dict(agent="codex"),dict(terminal="reused")):
+            with self.assertRaises(s.SessionError):
+                self.ask("type",keys=["enter"],**dict(target,**changed))
+        self.assertTrue(all(c[:2]==("pane","get") for c in self.calls))
+
     def test_send_now_stop_and_blocked_agent(self):
         target = dict(pane="w1:p1", terminal="term_1", session=self.parent["id"])
         for name in ("codex", "claude"):
