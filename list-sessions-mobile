@@ -14,6 +14,7 @@ import time
 import uuid
 from collections import deque
 from contextlib import contextmanager
+from functools import lru_cache
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import unquote, urlsplit
@@ -117,6 +118,67 @@ def pane_info(p):
     return dict(id=p["pane_id"], terminal=p["terminal_id"], tab=p["tab_id"], workspace=p["workspace_id"],
                 agent=p.get("agent") or "", status=p.get("agent_status") or "unknown",
                 session=key[1] if key else "", cwd=p.get("foreground_cwd") or p.get("cwd") or "")
+
+
+@lru_cache(maxsize=256)
+def saved_title(agent, sid, path, version):
+    meta = (s.parse(path, title_only=True) if agent == "claude"
+            else s.parse_codex(sid, "", path, None, 0, title_only=True))
+    return meta["title"][:140] if meta else ""
+
+
+def label_panes(panes):
+    """Resolve only open sessions. Never build the full Git tree on a Tabs poll."""
+    keys = {(p["agent"], p["session"]) for p in panes if p["session"]}
+    if not keys:
+        return
+    links = s.load_links()
+    titles = {}
+    for agent in s.AGENTS:
+        ids = {sid for owner, sid in keys if owner == agent}
+        if not ids:
+            continue
+        if agent == "codex":
+            for sid, title in s.codex_titles().items():
+                if sid in ids and title:
+                    titles[agent, sid] = title[:140]
+                    ids.remove(sid)
+            paths = (s.CODEX_HOME / "sessions").rglob("*.jsonl")
+        else:
+            paths = s.ROOT.glob("*/*.jsonl")
+        if not ids:
+            continue
+        for path in paths:
+            sid = path.stem[-36:] if agent == "codex" else path.stem
+            if sid not in ids:
+                continue
+            try:
+                st = path.stat()
+                titles[agent, sid] = saved_title(agent, sid, path, (st.st_ino, st.st_size, st.st_mtime_ns))
+            except OSError:
+                continue
+            ids.remove(sid)
+            if not ids:
+                break
+    for p in panes:
+        key = p["agent"], p["session"]
+        link = links.get(p["session"])
+        p["chat"] = titles.get(key, "")
+        p["name"] = link["name"] if link and s.session_key(link["child"]) == key else p["chat"]
+
+
+def session_tabs(workspace):
+    """Use the same live identity as Tabs, even for sessions in other workspaces."""
+    labels = {t["tab_id"]: (t.get("label") or "").strip() for t in h("tab", "list")["tabs"]}
+    panes = h("pane", "list")["panes"]
+    live = {}
+    # Prefer the selected workspace when a conversation is open more than once.
+    for pane in sorted(panes, key=lambda p: p["workspace_id"] != workspace):
+        p = pane_info(pane)
+        if p["session"]:
+            live.setdefault(p["agent"] + ":" + p["session"],
+                            dict(tabName=labels.get(p["tab"], ""), status=p["status"]))
+    return live
 
 
 def target(p):
@@ -678,10 +740,14 @@ class Bridge:
                 project = ""
             return s.activity_stats(self.activity, period, project)
         if op == "tabs":
+            if req.get("sessions"):
+                return dict(live=session_tabs(ws))
             tabs = h("tab", "list", "--workspace", ws)["tabs"]
-            panes = h("pane", "list", "--workspace", ws)["panes"]
-            return dict(tabs=[dict(id=t["tab_id"], name=t.get("label") or "Tab " + str(t["number"]),
-                                   panes=[pane_info(p) for p in panes if p["tab_id"] == t["tab_id"]])
+            panes = [pane_info(p) for p in h("pane", "list", "--workspace", ws)["panes"]]
+            label_panes(panes)
+            return dict(tabs=[dict(id=t["tab_id"], label=(t.get("label") or "").strip(),
+                                   name=t.get("label") or "Tab " + str(t["number"]),
+                                   panes=[p for p in panes if p["tab"] == t["tab_id"]])
                               for t in tabs])
         if op == "new":
             kind = required(req, "kind")
@@ -769,15 +835,18 @@ class Bridge:
                 projects = {p for p in s.ROOT.glob("*") if p.is_dir()} | {s.ROOT / key for key in codex}
                 rows = s.interactive_rows(projects, show_all=True, codex=codex)
             self.rows = {r["id"]: r for r in rows}
-            tabs = s.Herdr(remote_workspace=ws)
+            live = session_tabs(ws)
             result = []
             for r in rows:
                 link = r.get("link", {})
+                tab = live.get(s.owner(r) + ":" + r["id"], {})
+                status = tab.get("status", "closed")
                 commits = [c for c in r.get("commits", []) if c["included"]]
                 result.append(dict(id=r["id"], agent=s.owner(r), name=link.get("name") or r["title"][:140],
+                    chat=r["title"][:140], tabName=tab.get("tabName", ""),
                     kind=link.get("kind") or ("main" if r.get("main") else "session"),
                     depth=r["depth"], connector=r["connector"], cwd=r.get("cwd") or "",
-                    status=tabs.status(r), merged=link.get("last_merge", "")[:8],
+                    status="Open" if status == "unknown" else status.capitalize(), merged=link.get("last_merge", "")[:8],
                     integration=r.get("integration"), dirty=r.get("dirty"),
                     committed=len(commits), inferred=sum(c["source"] == "inferred" for c in commits),
                     pending=bool(r.get("pending")), short=s.short_id(r)))

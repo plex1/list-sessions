@@ -270,7 +270,7 @@ public class MainActivity extends Ui {
                         || !saved.optString("agent").equals(candidate.optString("agent"))
                         || !saved.optString("session").equals(candidate.optString("session")))continue;
                 lastPage="tree".equals(saved.optString("back"))?"tree":"tabs";
-                terminal(candidate,tab.optString("name"),saved);
+                terminal(candidate,tabTitle(tab,candidate),saved);
                 return;
             }
         }
@@ -424,6 +424,27 @@ public class MainActivity extends Ui {
         String s=p.optString("status");
         return s.isEmpty()||s.equals("unknown")?"open":s;
     }
+    static String heading(String tab,JSONObject session,String fallback){
+        if(!tab.trim().isEmpty())return tab.trim();
+        String name=session.optString("name").trim();
+        return name.isEmpty()||name.equals("(no text)")?fallback:name;
+    }
+    static String tabTitle(JSONObject tab,JSONObject p){
+        return heading(tab.optString("label",tab.optString("name")),p,tab.optString("name"));
+    }
+    static String sessionTitle(JSONObject row){
+        return heading(row.optString("tabName"),row,row.optString("short"));
+    }
+    void subtitle(LinearLayout item,String title,JSONObject session){
+        // A linked branch can have its own name as well as a transcript title.
+        String name=session.optString("name").trim(),chat=session.optString("chat").trim();
+        if(name.equalsIgnoreCase(title)||name.equals("(no text)"))name="";
+        if(chat.equalsIgnoreCase(title)||chat.equalsIgnoreCase(name)||chat.equals("(no text)"))chat="";
+        if(name.isEmpty()&&chat.isEmpty())return;
+        TextView sub=label(name.isEmpty()?chat:chat.isEmpty()?name:name+"  ·  "+chat,13,DIM,false);
+        sub.setMaxLines(2);sub.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        gap(item,4);item.addView(sub);
+    }
     void drawTabs(){
         list.removeAllViews();
         caption=small(tabs.length()==0?"LOADING TABS…":tabs.length()+" TABS   /   "+workspace);
@@ -434,12 +455,14 @@ public class MainActivity extends Ui {
             for(int j=0;j<ps.length();j++){
                 JSONObject p=ps.optJSONObject(j);
                 LinearLayout item=box(false);pad(item,15,14);
-                LinearLayout title=box(true);title.addView(clip(label(t.optString("name"),17,TEXT,true)),flex());
+                String name=tabTitle(t,p);
+                LinearLayout title=box(true);title.addView(clip(label(name,17,TEXT,true)),flex());
                 gap(title,6);title.addView(badge(status(p)));item.addView(title);
+                subtitle(item,name,p);
                 gap(item,7);
                 String agent=p.optString("agent");String cwd=p.optString("cwd");
                 item.addView(path((agent.isEmpty()?"Terminal":agent)+"    "+p.optString("id")+"    "+cwd));
-                click(item,()->terminal(p,t.optString("name")));card.addView(item);
+                click(item,()->terminal(p,name));card.addView(item);
                 if(j+1<ps.length()){ View rule=new View(this);rule.setBackgroundColor(LINE);card.addView(rule,size(-1,dp(1))); }
             }
             list.addView(card);gap(list,10);
@@ -634,9 +657,9 @@ public class MainActivity extends Ui {
             for(int i=0;i<tabs.length();i++){
                 JSONObject tab=tabs.optJSONObject(i);JSONArray ps=tab.optJSONArray("panes");
                 for(int j=0;j<ps.length();j++){
-                    JSONObject p=ps.optJSONObject(j);items.add(p);titles.add(tab.optString("name"));
+                    JSONObject p=ps.optJSONObject(j);items.add(p);titles.add(tabTitle(tab,p));
                     names.add((p.optString("terminal").equals(pane.optString("terminal"))?"✓  ":"")+
-                        tab.optString("name")+"   ·   "+status(p)+(ps.length()>1?"   "+p.optString("id"):""));
+                        tabTitle(tab,p)+"   ·   "+status(p)+(ps.length()>1?"   "+p.optString("id"):""));
                 }
             }
             options("Switch tab or pane",names.toArray(new String[0]),i->terminal(items.get(i),titles.get(i)));
@@ -660,7 +683,7 @@ public class MainActivity extends Ui {
     void tree(int position){
         clear("tree");restoreScroll=position;top("Sessions","Refresh",this::loadTree);
         LinearLayout filter=box(true);pad(filter,14,2);
-        EditText search=field("Search name, path or ID",query);
+        EditText search=field("Search tab, chat, path or ID",query);
         filter.addView(search,flex());gap(filter,8);filter.addView(secondary("Folder",this::folderDialog));
         page.addView(filter);
         caption=path(folder.isEmpty()?"All projects":folder);pad(caption,18,10);page.addView(caption);
@@ -693,22 +716,42 @@ public class MainActivity extends Ui {
     }
     final Map<String,TextView> sessionBadges=new HashMap<>();
     void updateBadges(){
-        if(sessionBadges.isEmpty())return;
-        poll(obj("op","tabs"),data->{
-            tabs=data.optJSONArray("tabs");
-            Map<String,String> live=new HashMap<>();
-            for(int i=0;i<tabs.length();i++){
-                JSONArray ps=tabs.optJSONObject(i).optJSONArray("panes");
+        if(rows.length()>0)poll(obj("op","tabs","sessions",true),this::refreshSessionTabs);
+    }
+    void refreshSessionTabs(JSONObject data){
+        JSONObject live=data.optJSONObject("live");
+        if(live==null){
+            // Earlier SSH helpers return the ordinary workspace tab list.
+            live=new JSONObject();
+            JSONArray fresh=data.optJSONArray("tabs");
+            for(int i=0;fresh!=null && i<fresh.length();i++){
+                JSONObject tab=fresh.optJSONObject(i);
+                JSONArray ps=tab.optJSONArray("panes");
                 for(int j=0;j<ps.length();j++){
-                    JSONObject p=ps.optJSONObject(j);live.put(p.optString("session"),status(p));
+                    JSONObject p=ps.optJSONObject(j);
+                    try{live.put(p.optString("agent")+":"+p.optString("session"),
+                        obj("tabName",tab.optString("name"),"status",status(p)));}
+                    catch(JSONException invalid){return;}
                 }
             }
-            for(String id:sessionBadges.keySet()){
-                TextView t=sessionBadges.get(id);
-                String st=live.getOrDefault(id,"closed");
-                t.setText("● "+st);t.setTextColor(tint(st));
-            }
-        });
+        }
+        boolean renamed=false;
+        for(int i=0;i<rows.length();i++){
+            JSONObject r=rows.optJSONObject(i);
+            String key=r.optString("agent")+":"+r.optString("id");
+            JSONObject tab=live.optJSONObject(key);
+            String name=tab==null?"":tab.optString("tabName");
+            String st=tab==null?"closed":status(tab);
+            renamed|=!name.equals(r.optString("tabName"));
+            try{r.put("tabName",name).put("status",st);}
+            catch(JSONException invalid){return;}
+            TextView t=sessionBadges.get(key);
+            if(t!=null){t.setText("● "+st);t.setTextColor(tint(st));}
+        }
+        if(renamed){
+            restoreScroll=viewport.getScrollY();
+            drawTree();
+        }
     }
     void gitBadge(LinearLayout item,String text,int color){
         TextView badge=label(text,13,BG,true);
@@ -721,7 +764,7 @@ public class MainActivity extends Ui {
         String filter=query.toLowerCase(Locale.ROOT);
         for(int i=0;i<rows.length();i++){
             JSONObject r=rows.optJSONObject(i);
-            String id=r.optString("id"),name=r.optString("name"),kind=r.optString("kind"),cwd=r.optString("cwd");
+            String id=r.optString("id"),name=sessionTitle(r),kind=r.optString("kind"),cwd=r.optString("cwd");
             JSONObject integration=r.optJSONObject("integration");
             String mergeState=integration==null?"":integration.optString("state");
             String target=integration==null?"":integration.optString("target");
@@ -734,7 +777,7 @@ public class MainActivity extends Ui {
             String badgeText=included?(mergeState.equals("original")?"✓ IN "+target:"✓ MERGED"):
                 newer?"+ NEW COMMITS":hash.isEmpty()?"":"LAST MERGED";
             if(direct)badgeText=(inferred>0?"≈ COMMITTED":"✓ COMMITTED")+" ("+committed+")";
-            if(!(name+" "+id+" "+kind+" "+cwd+" "+badgeText+" "+target+" "+hash+(dirty?" dirty":""))
+            if(!(name+" "+r.optString("name")+" "+r.optString("chat")+" "+id+" "+kind+" "+cwd+" "+badgeText+" "+target+" "+hash+(dirty?" dirty":""))
                     .toLowerCase(Locale.ROOT).contains(filter))continue;
             count++;
             int depth=Math.min(4,r.optInt("depth"));
@@ -745,12 +788,12 @@ public class MainActivity extends Ui {
             else if(included || direct)item.setBackground(bg(0xff102924,12,0xff255247));
             LinearLayout first=box(true);
             int ink=direct && inferred>0?BLUE:included||direct?GREEN:TEXT;
-            TextView t=label((depth>0?"↳  ":"")+name,16,dirty||newer?yellow:ink,true);
+            TextView t=label((depth>0?"↳  ":"")+name,17,dirty||newer?yellow:ink,true);
             t.setMaxLines(2);t.setEllipsize(android.text.TextUtils.TruncateAt.END);first.addView(t,flex());
             String st=r.optString("status").toLowerCase(Locale.ROOT);
             TextView live=label("● "+st,12,tint(st),true);
-            sessionBadges.put(id,live);gap(first,5);first.addView(live);
-            item.addView(first);gap(item,6);
+            sessionBadges.put(r.optString("agent")+":"+id,live);gap(first,5);first.addView(live);
+            item.addView(first);subtitle(item,name,r);gap(item,6);
             if(!badgeText.isEmpty()){
                 int color=direct?ink:included?GREEN:newer?yellow:DIM;
                 String shortHash=hash.substring(0,Math.min(hash.length(),8));
@@ -769,7 +812,10 @@ public class MainActivity extends Ui {
     void details(JSONObject row){
         call(obj("op","details","id",row.optString("id")),data->{
             LinearLayout form=box(false);pad(form,18,12);
-            AlertDialog d=dialog(row.optString("name")).setView(scroll(form)).setNegativeButton("Back",null).create();
+            String title=sessionTitle(row);
+            AlertDialog d=dialog(title).setView(scroll(form)).setNegativeButton("Back",null).create();
+            subtitle(form,title,row);
+            if(form.getChildCount()>0)gap(form,12);
             form.addView(button(row.optBoolean("pending")?"Start session":"Open session  →",BG,GREEN,()->{d.dismiss();launch(row,"resume",row.optString("agent"));}));
             if(!row.optBoolean("pending")){
                 gap(form,9);
@@ -798,7 +844,7 @@ public class MainActivity extends Ui {
     }
     void launch(JSONObject row,String action,String agent){
         call(obj("op","launch","id",row.optString("id"),"action",action,"child",agent),
-             result->terminal(result,(action.equals("resume")?"":action+" · ")+row.optString("name")));
+             result->terminal(result,(action.equals("resume")?"":action+" · ")+sessionTitle(row)));
     }
     void reparent(JSONObject child){
         String id=child.optString("id");
@@ -814,7 +860,7 @@ public class MainActivity extends Ui {
             JSONObject r=rows.optJSONObject(i);
             if(i>root && r.optInt("depth")==0)break;
             if(i==old||i>=idx&&i<end||r.optBoolean("pending"))continue;
-            names.add((i==root?"main  ·  ":"")+r.optString("name")+"  ·  "+r.optString("short"));
+            names.add((i==root?"main  ·  ":"")+sessionTitle(r)+"  ·  "+r.optString("short"));
             ids.add(r.optString("id"));
         }
         if(ids.isEmpty()){toast("No other parent in this tree");return;}

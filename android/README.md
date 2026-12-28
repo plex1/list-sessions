@@ -105,6 +105,11 @@ launches an agent. Check the pane before repeating an interrupted action.
 
 - **Tabs** lists open tabs and their panes, including shells. Tap the workspace
   name at the top to change workspaces.
+- **Tabs** and **Sessions** show the Herdr tab name in large type, with the
+  session or chat title underneath. Use **••• → Rename tab** to change the
+  heading in both lists. If the tab is unnamed or closed, the session name
+  becomes the heading. Search **Sessions** by tab name, chat title or branch
+  name. Renaming a tab leaves the saved conversation and Git branch unchanged.
 - On **Tabs** or **Sessions**, tap **＋ New** and choose Claude, Codex,
   Terminal or the interactive picker. Tap **▾** beside **Working directory**
   to see previous folders on this SSH host. Recent phone launches come

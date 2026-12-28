@@ -147,7 +147,7 @@ def commit_reports(text, stamp):
     return found
 
 
-def parse(jsonl: Path, keep_prompts: int = 0):
+def parse(jsonl: Path, keep_prompts: int = 0, *, title_only=False):
     first_ts = last_ts = title = summary = ai_title = last_user = None
     cwds = []
     prompts = deque(maxlen=keep_prompts) if keep_prompts else None
@@ -158,6 +158,11 @@ def parse(jsonl: Path, keep_prompts: int = 0):
         with jsonl.open("rb") as fh:
             for line in fh:
                 n += 1
+                # The mobile tab list only needs the latest ai-title and the
+                # first available fallback. Skip large tool and API records.
+                if title_only and b'"aiTitle"' not in line:
+                    if ai_title or summary or (title and b'"summary"' not in line):
+                        continue
                 # API traces duplicate messages, including their nested cwd fields.
                 # Only their top-level timestamp contributes to the picker.
                 if keep_prompts and line.startswith((b'{"type":"api-request"', b'{"type":"api-request-shape"')):
@@ -268,7 +273,7 @@ def codex_files():
             continue
 
 
-def codex_projects():
+def codex_titles():
     titles = {}
     try:
         with (CODEX_HOME / "session_index.jsonl").open("rb") as index:
@@ -281,13 +286,18 @@ def codex_projects():
                     continue
     except OSError:
         pass
+    return titles
+
+
+def codex_projects():
+    titles = codex_titles()
     projects = {}
     for sid, cwd, path in codex_files():
         projects.setdefault(encode(cwd), []).append((sid, cwd, path, titles.get(sid)))
     return projects
 
 
-def parse_codex(sid, cwd, path, title, keep_prompts):
+def parse_codex(sid, cwd, path, title, keep_prompts, *, title_only=False):
     """Use response messages or their event equivalents, never tool output or reasoning."""
     cwds = [cwd]
     first = last = None
@@ -350,6 +360,8 @@ def parse_codex(sid, cwd, path, title, keep_prompts):
                 data = streams[kind]
                 if role == "user":
                     data["first"] = data["first"] or text
+                    if title_only and kind == "response_item":
+                        break
                     data["last"] = text
                     data["prompts"].append(text)
                 data["dialogue"].append((role, text[:1500]))

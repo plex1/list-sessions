@@ -233,13 +233,46 @@ class MobileTests(SessionFixture):
 
     def test_tabs_and_tree_no_desktop_focus(self):
         self.assertEqual(self.ask("workspaces")["spaces"][0]["name"], "Dev")
-        self.assertEqual(self.ask("tabs")["tabs"][0]["panes"][0]["session"], self.parent["id"])
+        tab = self.ask("tabs")["tabs"][0]
+        self.assertEqual(tab["panes"][0]["session"], self.parent["id"])
+        self.assertEqual(tab["panes"][0]["chat"], "review changes")
         rows = self.ask("tree")["rows"]
         self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["tabName"], tab["label"])
+        self.assertEqual(rows[0]["chat"], tab["panes"][0]["chat"])
         self.assertEqual(rows[0]["status"], "Idle")
         self.assertNotIn("dialogue", rows[0])
         self.assertEqual(self.ask("launch", id=self.parent["id"], action="resume")["pane"], "w1:p1")
         self.assertFalse(any("focus" in c or "create" in c for c in self.calls))
+
+    def test_titles_follow_the_pane_and_refresh_without_building_the_tree(self):
+        sid = self.parent["id"]
+        path = self.marker_dir / self.parent["project"] / (sid + ".jsonl")
+        with patch.object(s, "parse", wraps=s.parse) as parse:
+            for _ in range(2):
+                self.assertEqual(self.ask("tabs")["tabs"][0]["panes"][0]["chat"], "review changes")
+            self.assertEqual(parse.call_count, 1)
+            with path.open("a") as stream:
+                for title in ("Old", "Updated"):
+                    print(json.dumps(dict(type="ai-title", aiTitle=title)), file=stream)
+            self.assertEqual(self.ask("tabs")["tabs"][0]["panes"][0]["chat"], "Updated")
+        self.panes[0] = pane(1, dict(self.parent, agent="codex"))
+        home = self.repo.parent / "codex"
+        home.mkdir(exist_ok=True)
+        (home / "session_index.jsonl").write_text(json.dumps(dict(id=sid, thread_name="Different agent")))
+        self.assertEqual(self.ask("tabs")["tabs"][0]["panes"][0]["chat"], "Different agent")
+        self.assertEqual(self.ask("tree")["rows"][0]["tabName"], "")
+        self.panes[0] = pane(1)
+        self.assertNotIn("chat", self.ask("tabs")["tabs"][0]["panes"][0])
+        self.assertEqual(self.ask("tabs", sessions=True)["live"], {})
+
+    def test_live_labels_prefer_selected_workspace_and_handle_closed_sessions(self):
+        self.panes.insert(0, dict(pane(2, self.parent, "working"), workspace_id="w2", tab_id="w2:t2"))
+        key = "claude:" + self.parent["id"]
+        self.assertEqual(self.ask("tabs", sessions=True)["live"][key], dict(tabName="Main", status="idle"))
+        self.panes = [pane(1)]
+        closed = self.ask("tree")["rows"][0]
+        self.assertEqual((closed["tabName"], closed["name"], closed["status"]), ("", "review changes", "Closed"))
 
     def test_integration_badge_is_separate_from_agent_status(self):
         info = dict(state="original", target="sessions/main", commit="a" * 40)

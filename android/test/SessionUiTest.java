@@ -489,6 +489,57 @@ public class SessionUiTest {
         TextView literal=(TextView)((HorizontalScrollView)panel.getChildAt(1)).getChildAt(0);
         assertEquals(table,literal.getText().toString());
     }
+    private TextView findLabel(View view,String text){
+        if(view instanceof TextView && text.contentEquals(((TextView)view).getText()))return (TextView)view;
+        if(view instanceof ViewGroup){
+            ViewGroup box=(ViewGroup)view;
+            for(int i=0;i<box.getChildCount();i++){
+                TextView match=findLabel(box.getChildAt(i),text);
+                if(match!=null)return match;
+            }
+        }
+        return null;
+    }
+    @Test public void tabAndSessionCardsUseTheSameTitleAndSmallerSubtitle() throws Exception {
+        pane.put("name","Decoder design").put("chat","Decoder design");
+        JSONObject tab=ui.obj("name","MLIR","label","MLIR","panes",new JSONArray().put(pane));
+        ui.tabs=new JSONArray().put(tab);
+        ui.home();
+        float primary=findLabel(ui.list,"MLIR").getTextSize();
+        float secondary=findLabel(ui.list,"Decoder design").getTextSize();
+        assertTrue(primary>secondary);
+        JSONObject row=ui.obj("agent","codex","id","abc","tabName","MLIR","name","Decoder design",
+            "chat","Decoder design","status","Idle","short","001","kind","main");
+        ui.rows=new JSONArray().put(row);
+        ui.tree();
+        assertEquals(primary,findLabel(ui.list,"MLIR").getTextSize(),0f);
+        assertEquals(secondary,findLabel(ui.list,"Decoder design").getTextSize(),0f);
+        ui.query="decoder";ui.drawTree();
+        assertNotNull(findLabel(ui.list,"MLIR"));
+        ui.query="review";ui.drawTree();
+        assertNull(findLabel(ui.list,"MLIR"));
+        ui.refreshSessionTabs(ui.obj("live",ui.obj("codex:abc",ui.obj("tabName","Review","status","working"),
+            "claude:abc",ui.obj("tabName","Wrong tab","status","idle"))));
+        assertNotNull(findLabel(ui.list,"Review"));
+        assertNotNull(findLabel(ui.list,"● working"));
+        ui.query="";
+        ui.refreshSessionTabs(ui.obj("live",new JSONObject()));
+        assertEquals(primary,findLabel(ui.list,"Decoder design").getTextSize(),0f);
+        assertNull(findLabel(ui.list,"Review"));
+        assertNotNull(findLabel(ui.list,"● closed"));
+    }
+    @Test public void emptyAndRepeatedNamesDoNotTakeExtraSpace() throws Exception {
+        JSONObject tab=ui.obj("label","","name","Tab 3");
+        assertEquals("Tab 3",MainActivity.tabTitle(tab,pane));
+        pane.put("name","Compiler").put("chat","compiler");
+        assertEquals("Compiler",MainActivity.tabTitle(tab,pane));
+        LinearLayout item=ui.box(false);
+        ui.subtitle(item,"Compiler",pane);
+        assertEquals(0,item.getChildCount());
+        pane.put("name","opwidth").put("chat","Operand widths");
+        ui.subtitle(item,"MLIR",pane);
+        assertNotNull(findLabel(item,"opwidth  ·  Operand widths"));
+    }
     @Test public void restoreReaderOnlyForSameOccupant() throws Exception {
         ui.tree();
         ui.terminal(pane,"old");
