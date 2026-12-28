@@ -2,7 +2,8 @@
 
 Browse, fork and merge **Claude Code and Codex** sessions in one terminal
 picker. Press `t` to see how your sessions relate and `a` to switch agents.
-Use `n` to start an **independent** conversation in the same directory.
+Use `n` for an **independent** conversation without parent details or
+`N` (Shift+N) to include the parent and main session IDs.
 See [Development workflows](#development-workflows)
 for a mixed-agent example and other ways to organize your work.
 You can also [ask the parent agent to merge a child](#ask-the-parent-agent-to-merge-a-child)
@@ -147,7 +148,7 @@ prompts. Use `list-sessions -ai` (or `-ia`) to browse every project.
 - `Tab` cycles through preview details when the terminal is too short to show them all.
 - `u` toggles sessions from parent directories that visited the current Git
   checkout. This starts **off** each time you run `list-sessions -i`.
-- `a` switches the **child agent** shown in the footer for the next `n`, `f`, `b`
+- `a` switches the **child agent** shown in the footer for the next `n`, `N`, `f`, `b`
   or `s`. Moving to another row restores the default, the highlighted agent.
   The command-line flag `-a` means all projects.
 
@@ -168,7 +169,7 @@ tab 1 and [Herdr's default shortcuts](https://herdr.dev/tui/docs/config-referenc
    Use the picker's actual tab number if it isn't the first tab.
 3. Press `a` if you want to switch agents, then `b`. Choose the repository,
    name the branch, choose a worktree location and confirm in the new tab.
-   The picker also opens a new tab for `f`, `n` and `s`.
+   The picker also opens a new tab for `f`, `n`, `N` and `s`.
 4. Switch back to the picker while the agent works. The list and tree
    refresh about every three seconds. Press `r` to refresh immediately.
    The picker keeps your selection and tree settings.
@@ -199,7 +200,7 @@ agent and session ID match. Two conversations can share the same directory.
 
 ### Wait for another agent from inside a conversation
 
-Start a child normally, for example with `n` on `to_mlir`. In the child
+Start a child normally, for example with `N` on `to_mlir`. In the child
 conversation, use the optional [wait-for-agent skill](skills/wait-for-agent/SKILL.md).
 You can decide what to wait for at any point, without restarting the child.
 
@@ -409,7 +410,8 @@ in different directories.
 
 | Key | What happens after confirmation |
 | --- | --- |
-| `n` | Start an independent session in the same directory. Share files and start with no inherited conversation or handover. |
+| `n` | Independent · no parent info. Share files and start without mentioning the parent. |
+| `N` | Independent · with parent IDs. Share files and introduce the parent and main session by agent and ID. |
 | `f` | Fork the conversation in the same directory. Both sessions share files. |
 | `b` | Fork into a new Git branch and worktree containing the full repository. |
 | `s` | Split a tracked directory into its own Git branch and worktree, then fork there. |
@@ -471,10 +473,10 @@ preview before sharing it. The usual Git checks still apply, including the
 clean checkout requirement for worktrees. A busy agent still blocks a
 merge (`m`). Retry it when both agents are idle.
 
-With `n`, the picker skips the handover on creation even if you switch agents.
-It stores the parent link locally. Claude opens directly, while Codex uses
-one short setup turn to obtain a new thread ID. This turn can count toward usage.
-The agent's usual permissions, project instructions and memory settings apply.
+Both `n` and `N` skip the handover on creation, even across agents. The
+picker stores the parent link locally. Codex uses one short setup turn to
+obtain a new thread ID. Claude opens directly with `n` and receives the
+introduction as its first message with `N`. Setup turns can count toward usage.
 
 The first confirmation starts the workflow. Declining it starts no agent.
 At the cross-agent handover preview, press `Enter` or type `n` to cancel.
@@ -705,9 +707,22 @@ back, select the **child** and press `m`. Each merge goes up one level.
 | [Compare alternative solutions](#competing-experiments) | `b` | Separate checkouts starting at the same commit |
 | [Work on one component](#component-development) | `s`, then `b` | A tracked directory becomes the root of its own checkout |
 | [Investigate a question](#side-investigations) | `f` | A separate conversation sharing the parent's files |
-| [Start with fresh context](#independent-sessions) | `n` | Same files, no inherited conversation |
+| [Start with fresh context](#independent-sessions) | `n` or `N` | Same files, optional parent IDs, no inherited conversation |
 
 ### Independent sessions
+
+Use **`n`** for an independent opinion. The launcher leaves the parent
+relationship out of the agent's opening context. Use **`N`** for work
+that needs coordination. You can review the opening message before
+confirming. It identifies the new session, its immediate parent and the
+main session, and explains how to wait for the parent in Herdr. The agent
+waits for your task. Neither option copies the parent's prompts, answers
+or handover.
+
+Both share the existing files and your agent's usual permissions, project
+instructions and memory settings. The local link is still available to
+`list-sessions`. Omitting IDs reduces hints about earlier work but cannot
+prevent an agent from discovering other sessions through tools or files.
 
 1. Highlight the session whose files you want to work on, for example
    `to-mlir`. Optionally press `a` to switch between Claude and Codex.
@@ -717,6 +732,11 @@ back, select the **child** and press `m`. Each merge goes up one level.
 3. Reopen the tree with `t`. Select `translator-tests [independent]` and
    press `Enter` to continue or `m` to send its findings back to `to-mlir`.
    Cross-agent merges still ask you to review the handover before sharing.
+
+For a coordinated review, press `N` instead and name the child `review`.
+It appears as `review [independent+ids]`. Ask it to “Wait until my parent
+is idle, then review the translator against the specification without
+editing files.” The wait starts only when requested.
 
 **Edits are visible immediately** in the shared directory, even if you never
 press `m`. For a review without edits, ask the agent to leave files unchanged.

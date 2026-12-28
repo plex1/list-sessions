@@ -304,6 +304,27 @@ class MobileTests(SessionFixture):
         terminal, action, ref = json.loads(job.read_text())
         self.assertEqual((terminal, action, ref["child_agent"]), ("term_2", "branch", "codex"))
 
+    def test_both_independent_modes_dispatch_while_source_is_busy(self):
+        self.panes[0]["agent_status"] = "working"
+        self.ask("tree", cwd=str(self.repo))
+        for kind in ("independent", "independent+ids"):
+            self.ask("launch", id=self.parent["id"], action=kind, child="codex")
+            job, = (s.state_dir() / "herdr").glob("*.job")
+            terminal, action, ref = json.loads(job.read_text())
+            self.assertEqual((terminal, action, ref["child_agent"]), ("term_2", kind, "codex"))
+            self.assertNotIn("busy_source", ref)
+            job.unlink()
+
+    def test_chat_skips_plain_setup_turn_and_keeps_requested_introduction(self):
+        def message(text):
+            return mobile["conversation_line"]("codex", dict(type="event_msg",
+                payload=dict(type="user_message", message=text)))
+        self.assertIsNone(message(s.READY_PROMPT))
+        self.assertIsNone(message("Reply only 'Ready' and wait for my task. Do not use tools or read files."))
+        intro = s.independent_intro(s.new_link(self.parent, "independent+ids", "review"))
+        self.assertEqual(message(intro), dict(role="user", text=intro))
+        self.assertEqual(message("Ready to review?")["text"], "Ready to review?")
+
     def test_stats_filters_reuse_index_until_refresh_without_touching_tabs(self):
         with patch.object(s,"activity_index",return_value=([],[])) as scan:
             report=self.ask("stats",period=30)

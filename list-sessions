@@ -35,12 +35,13 @@ t toggles the branch tree. In the tree, ← jumps to the parent and → to the f
 Press d in the tree to show or hide launch directories. The preview shows
 the default branch repository, Git state and any recorded merge destination.
 On short screens, Tab cycles through additional preview details.
-n starts an independent conversation in the same directory, with no inherited
-history or handover. f forks the conversation in place. b creates a Git
+n starts an independent conversation without parent details. N includes the
+parent and main session IDs. Both share files and start without history or
+a handover. f forks the conversation in place. b creates a Git
 worktree and s splits a tracked subtree into its own worktree.
 m asks the child for a handover before the parent reviews and merges the work.
 P changes a child's parent within its session tree. Enter previews, y confirms.
-Press a to switch the child agent (Claude or Codex) for n, f, b or s.
+Press a to switch the child agent (Claude or Codex) for n, N, f, b or s.
 Cross-agent handovers require confirmation. Independent sessions skip this on creation.
 In Herdr, press y to continue a cross-agent f, b or s from a busy source.
 The handover may miss work in progress. Merges still require idle agents.
@@ -203,6 +204,7 @@ def parse(jsonl: Path, keep_prompts: int = 0, *, title_only=False):
                     low = t.lower()
                     if (
                         t
+                        and not independent_setup(t)
                         and not t.startswith("<")
                         and "tool_result" not in low
                         and "caveat" not in low
@@ -234,9 +236,18 @@ def parse(jsonl: Path, keep_prompts: int = 0, *, title_only=False):
 
 CODEX_HOME = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").resolve()
 AGENTS = {"claude": "Claude", "codex": "Codex"}
-SHARED_KINDS = ("fork", "independent")
+INDEPENDENT_KINDS = ("independent", "independent+ids")
+SHARED_KINDS = ("fork", *INDEPENDENT_KINDS)
 WORKTREE_KINDS = ("branch", "subtree")
 BUSY_WARNING = "⚠ Handover may be incomplete."
+READY_PROMPT = "Please say 'Ready' and wait for my first task."
+SETUP_GREETINGS = (READY_PROMPT, "Reply only 'Ready' and wait for my task. Do not use tools or read files.")
+INTRO_PREFIX = "You are starting an independent session named "
+
+
+def independent_setup(text):
+    """Skip launcher turns in titles, prompt previews and activity counts."""
+    return text in SETUP_GREETINGS or (text.startswith(INTRO_PREFIX) and text.endswith(READY_PROMPT))
 
 
 def owner(ref):
@@ -280,7 +291,7 @@ def codex_titles():
             for line in index:
                 try:
                     record = json.loads(line)
-                    if isinstance(record.get("thread_name"), str):
+                    if isinstance(record.get("thread_name"), str) and not independent_setup(record["thread_name"]):
                         titles[record["id"]] = record["thread_name"]
                 except (ValueError, TypeError, KeyError, AttributeError):
                     continue
@@ -359,6 +370,8 @@ def parse_codex(sid, cwd, path, title, keep_prompts, *, title_only=False):
                     continue
                 data = streams[kind]
                 if role == "user":
+                    if independent_setup(text):
+                        continue
                     data["first"] = data["first"] or text
                     if title_only and kind == "response_item":
                         break
@@ -2090,19 +2103,34 @@ def launch_codex_child(link, prompt, source=None, worker=None):
     open_agent(child)
 
 
+def independent_intro(link):
+    if link["kind"] == "independent":
+        # Keep even the existence of a parent out of the opening message.
+        return READY_PROMPT
+    parent, main = link["parent"], link["main"]
+    return (
+        f'{INTRO_PREFIX}{link["name"]}.\n'
+        f'Immediate parent: {AGENTS[owner(parent)]} {parent["id"]}\n'
+        f'Main session: {AGENTS[owner(main)]} {main["id"]}\n'
+        "You share the parent's working directory and start with fresh context. "
+        "Use these IDs for coordination. Only consult other conversations if I ask. "
+        "If I ask you to wait for the parent to become idle in Herdr, "
+        "use `list-sessions --wait-for parent`.\n" + READY_PROMPT
+    )
+
+
 def launch_child(link, handover=None, worker=None):
     if worker:
         worker.track(link["child"], link["name"])
-    if link["kind"] != "independent":
+    if link["kind"] not in INDEPENDENT_KINDS:
         return launch_fork(link, handover, worker=worker)
 
-    # Keep the relationship solely in the local sidecar. Even a same-agent
-    # independent session must never receive a parent ID, transcript or summary.
     child = link["child"]
     if owner(child) == "codex":
         # Codex assigns its own ID on the first turn.
-        return launch_codex_child(link, "Reply only 'Ready' and wait for my task. Do not use tools or read files.", worker=worker)
-    claude(child["cwd"], "--session-id", child["id"], "--name", link["name"])
+        return launch_codex_child(link, independent_intro(link), worker=worker)
+    args = ["--", independent_intro(link)] if link["kind"] == "independent+ids" else []
+    claude(child["cwd"], "--session-id", child["id"], "--name", link["name"], *args)
     if transcript(child).is_file():
         mark_started(link)
 
@@ -2668,7 +2696,8 @@ def session_action(action, row, worker=None):
         directory = branch_directory(row)
         if directory is None:
             return
-    label = "independent session" if action == "independent" else action
+    label = {"independent": "independent session (no parent details)",
+             "independent+ids": "independent session (with parent IDs)"}.get(action, action)
     name = input(f"New {label} name (blank cancels): ").strip()
     if not name:
         return
@@ -2682,11 +2711,16 @@ def session_action(action, row, worker=None):
     if link is None:
         return
     destination = AGENTS[owner(link["child"])]
-    if action == "independent":
+    if action in INDEPENDENT_KINDS:
         print(f'Start an independent {destination} session in {link["child"]["cwd"]}.')
         print("Files are shared. No conversation history or handover will be sent.")
-        if owner(link["child"]) == "codex":
-            print("Codex uses one setup turn to create the session.")
+        if action == "independent+ids":
+            print("\nOpening message for the new agent")
+            print(independent_intro(link))
+        else:
+            print("The opening context omits the parent relationship and session IDs.")
+            if owner(link["child"]) == "codex":
+                print("Codex uses one setup turn to create the session.")
     else:
         print(f'Fork {describe(row)} into {destination} in {link["child"]["cwd"]}')
         if cross_agent(link):
@@ -2710,7 +2744,7 @@ def session_action(action, row, worker=None):
     if input(f"Start {destination} workflow? [y/N] ").strip().lower() != "y":
         return
     handover = None
-    if action == "independent":
+    if action in INDEPENDENT_KINDS:
         require_destination(link["child"])
     elif cross_agent(link):
         handover = fork_handover(link, worker)
@@ -3102,9 +3136,9 @@ def scan_activity(path, agent, sid, cwd):
                     continue
                 if role == "user":
                     text = text.strip()
-                    if not text or text.startswith(("<", "# AGENTS.md instructions", "Reply only 'Ready'",
-                                                     "You are the branch session ", "You are the fork session ",
-                                                     "You are the subtree session ", "Main session ")):
+                    if not text or independent_setup(text) or text.startswith((
+                            "<", "# AGENTS.md instructions", "You are the branch session ",
+                            "You are the fork session ", "You are the subtree session ", "Main session ")):
                         continue
                     entry = (ts, hashlib.sha256(text.encode()).hexdigest()[:20])
                     if (kind, entry) in seen:
@@ -3726,7 +3760,7 @@ def run_interactive(local_rows, load_ancestors=None, *, tabs=None, reload_rows=N
                 stdscr.addstr(detail_top + i, 0, fit_text(" " + ln, W - 1), attr)
 
             destination = child_agent or owner(m)
-            actions = f" a child [{AGENTS[destination]}]  n independent  f fork  b branch  s subtree  m merge"
+            actions = f" a child [{AGENTS[destination]}]  n independent  N +IDs  f fork  b branch  s subtree  m merge"
             if link and not m.get("pending"):
                 actions = " P reparent " + actions
             if not m.get("pending"):
@@ -3797,8 +3831,8 @@ def run_interactive(local_rows, load_ancestors=None, *, tabs=None, reload_rows=N
                 except (SessionError, OSError) as exc:
                     notice = str(exc)
                 continue
-            elif k in (curses.KEY_ENTER, 10, 13, ord("n"), ord("f"), ord("b"), ord("s"), ord("m")):
-                actions = {ord("n"): "independent", ord("f"): "fork", ord("b"): "branch",
+            elif k in (curses.KEY_ENTER, 10, 13, ord("n"), ord("N"), ord("f"), ord("b"), ord("s"), ord("m")):
+                actions = {ord("n"): "independent", ord("N"): "independent+ids", ord("f"): "fork", ord("b"): "branch",
                            ord("s"): "subtree", ord("m"): "merge"}
                 action = actions.get(k, "resume")
                 chosen = m if action == "resume" else dict(m, child_agent=destination)

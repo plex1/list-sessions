@@ -153,7 +153,12 @@ launches an agent. Check the pane before repeating an interrupted action.
 - Select a session and choose **Open session** to return to its running pane
   or resume it. **New child session** lets you choose a branch, subtree,
   fork or independent session, then Claude or Codex. Complete the normal
-  picker prompts in the new tab. Use **Merge…** for the handover and review.
+  picker prompts in the new tab. Choose **Independent · no parent info**
+  for a fresh opinion, or **Independent · with parent IDs** when the child
+  needs to coordinate with its parent. The second option previews the
+  introduction before you confirm. Both share the same files and start
+  without conversation history. Neither changes the agent's file permissions.
+  Use **Merge…** for the handover and review.
   An existing idle parent can receive the review in its own tab.
   **Reparent…** previews the new destination and requires confirmation.
 

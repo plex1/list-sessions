@@ -43,12 +43,16 @@ class AgentTests(base.SessionFixture):
         rows = self.rows()
         screen = Mock()
         screen.getmaxyx.return_value = (24, 80)
-        screen.getch.side_effect = map(ord, "ntan")
+        screen.getch.side_effect = map(ord, "ntanNaN")
         with patch("sys.stdin.isatty", return_value=True), patch("sys.stdout.isatty", return_value=True), \
                 patch.object(curses, "wrapper", lambda draw: draw(screen)), patch.object(curses, "curs_set"):
             for expected in ("claude", "codex"):
                 action, row = sessions.run_interactive(rows)
                 self.assertEqual(action, "independent")
+                self.assertEqual(row["child_agent"], expected)
+            for expected in ("claude", "codex"):
+                action, row = sessions.run_interactive(rows)
+                self.assertEqual(action, "independent+ids")
                 self.assertEqual(row["child_agent"], expected)
         self.assertTrue(any("n independent" in call.args[2] for call in screen.addstr.call_args_list))
 
@@ -84,6 +88,7 @@ class AgentTests(base.SessionFixture):
                 summary.assert_not_called()
                 self.assertEqual(turn.call_count, 1)
                 self.assertIsNone(turn.call_args.kwargs.get("fork"))
+                self.assertEqual(turn.call_args.args[1], "Please say 'Ready' and wait for my first task.")
                 self.assertNotIn(parent["id"], turn.call_args.args[1])
                 self.assertNotIn("Review compiler", turn.call_args.args[1])
                 opened.assert_called_once_with(child)
@@ -92,6 +97,54 @@ class AgentTests(base.SessionFixture):
                 self.assertEqual(row["link"]["main"]["id"], parent["id"])
                 self.assertIn("tests [independent]", sessions.tree_row(row, 80))
                 self.assertIn("conversation only", dict(sessions.preview_fields(row))["Merge into"])
+
+    def test_independent_with_ids_uses_metadata_only_for_both_agents(self):
+        first = sessions.new_link(dict(self.parent, child_agent="codex"), "fork", "translator")
+        sessions.save_link(first)
+        write_codex(self.repo, sid=first["child"]["id"], message="secret parent objective")
+        parent = self.rows()[1]
+        codex = write_codex(self.repo)
+        for agent in ("claude", "codex"):
+            with self.subTest(agent=agent), patch.object(sessions, "require_destination"), \
+                    patch.object(sessions, "agent_summary") as summary, patch.object(sessions, "claude") as claude, \
+                    patch.object(sessions, "codex_turn", return_value=(codex["id"], "Ready")) as turn, \
+                    patch.object(sessions, "open_agent"), patch("builtins.input", side_effect=["check", "y"]):
+                sessions.session_action("independent+ids", dict(parent, child_agent=agent))
+                summary.assert_not_called()
+                if agent == "claude":
+                    turn.assert_not_called()
+                    args = claude.call_args.args
+                    self.assertEqual(args[1], "--session-id")
+                    self.assertEqual(args[3:6], ("--name", "check", "--"))
+                    self.assertNotIn("--resume", args)
+                    sid, intro = args[2], args[-1]
+                else:
+                    claude.assert_not_called()
+                    self.assertIsNone(turn.call_args.kwargs["fork"])
+                    sid, intro = codex["id"], turn.call_args.args[1]
+                self.assertIn("named check", intro)
+                self.assertIn("Immediate parent: Codex " + parent["id"], intro)
+                self.assertIn("Main session: Claude " + self.parent["id"], intro)
+                self.assertIn("list-sessions --wait-for parent", intro)
+                for private in ("secret parent objective", "review changes", ".jsonl", "Do not use tools"):
+                    self.assertNotIn(private, intro)
+                row = next(r for r in self.rows() if r["id"] == sid)
+                self.assertIn("[independent+ids]", sessions.tree_row(row, 90))
+                self.assertEqual(sessions.merge_plan(row["link"]), sessions.MergePlan())
+                if agent == "claude":
+                    self.assertTrue(row["pending"])
+                    sessions.session_action("resume", row)
+                    self.assertEqual(claude.call_args.args, args)
+
+    def test_setup_messages_are_excluded_from_titles_previews_and_stats(self):
+        for kind in sessions.INDEPENDENT_KINDS:
+            intro = sessions.independent_intro(sessions.new_link(self.parent, kind, "review"))
+            ref = write_codex(self.repo, message=intro)
+            path = sessions.transcript(ref)
+            meta = sessions.parse_codex(ref["id"], str(self.repo), path, None, 12)
+            self.assertEqual(meta["prompts"], [])
+            self.assertEqual(meta["title"], "(no text)")
+            self.assertFalse(sessions.scan_activity(path, "codex", ref["id"], str(self.repo))["prompts"])
 
     def test_independent_merge_uses_immediate_parent_and_no_git(self):
         first = sessions.new_link(self.parent, "fork", "translator")

@@ -568,8 +568,8 @@ public class MainActivity extends Ui {
         bar.addView(button("•••",TEXT,CARD,this::paneMenu));page.addView(bar);
         HorizontalScrollView hs=new HorizontalScrollView(this);
         hs.setHorizontalScrollBarEnabled(false);LinearLayout strip=box(true);pad(strip,6,5);
-        String[] names={"Enter","↑","↓","←","→","Esc","Tab","⌫","Space","Ctrl+C","Ctrl+D","PgUp","PgDn","Home","End","Del","Shift+Tab","t","d","P","b","f","n","s","m","a","u","r","q","y"};
-        String[] keys={"enter","up","down","left","right","escape","tab","backspace","space","ctrl-c","ctrl-d","pageup","pagedown","home","end","delete","shift-tab","t","d","P","b","f","n","s","m","a","u","r","q","y"};
+        String[] names={"Enter","↑","↓","←","→","Esc","Tab","⌫","Space","Ctrl+C","Ctrl+D","PgUp","PgDn","Home","End","Del","Shift+Tab","t","d","P","b","f","n","N","s","m","a","u","r","q","y"};
+        String[] keys={"enter","up","down","left","right","escape","tab","backspace","space","ctrl-c","ctrl-d","pageup","pagedown","home","end","delete","shift-tab","t","d","P","b","f","n","N","s","m","a","u","r","q","y"};
         for(int i=0;i<keys.length;i++){
             final String key=keys[i];
             TextView b=button(names[i],i==0?GREEN:TEXT,CARD,()->{
@@ -821,9 +821,7 @@ public class MainActivity extends Ui {
                 gap(form,9);
                 form.addView(secondary("New child session",()->{
                     d.dismiss();
-                    String[] kinds={"branch","independent","fork","subtree"};
-                    options("Child type",new String[]{"Branch · own worktree","Independent · fresh context","Fork · shared files","Subtree · tracked directory"},
-                        i->options("Choose the child agent",new String[]{"Claude","Codex"},a->launch(row,kinds[i],a==0?"claude":"codex")));
+                    chooseChild(row);
                 }));
                 if(!row.optString("kind").matches("main|session")){
                     gap(form,9);LinearLayout actions=box(true);
@@ -841,6 +839,12 @@ public class MainActivity extends Ui {
             if(!last.isEmpty()){gap(form,14);form.addView(small("LAST PROMPT"));gap(form,5);form.addView(label(last,14,DIM,false));}
             d.show();
         });
+    }
+    void chooseChild(JSONObject row){
+        String[] kinds={"branch","independent","independent+ids","fork","subtree"};
+        options("Child type",new String[]{"Branch · own worktree","Independent · no parent info",
+                "Independent · with parent IDs","Fork · shared files","Subtree · tracked directory"},
+            i->options("Choose the child agent",new String[]{"Claude","Codex"},a->launch(row,kinds[i],a==0?"claude":"codex")));
     }
     void launch(JSONObject row,String action,String agent){
         call(obj("op","launch","id",row.optString("id"),"action",action,"child",agent),

@@ -24,7 +24,7 @@ s = SimpleNamespace(**runpy.run_path(str(Path(__file__).resolve().with_name("lis
 h = s.herdr
 Error = s.SessionError
 KEYS = {"enter", "up", "down", "left", "right", "escape", "tab", "backspace", "ctrl-c",
-        "ctrl-d", "space", "pageup", "pagedown", "y", "n", "q", "t", "d", "P", "a", "m", "b", "s", "f", "u", "r"}
+        "ctrl-d", "space", "pageup", "pagedown", "y", "n", "N", "q", "t", "d", "P", "a", "m", "b", "s", "f", "u", "r"}
 # Herdr encodes logical keys according to the pane's terminal modes. These
 # additional keys aren't named by its CLI, so send their VT sequences instead.
 VT_KEYS = {"home": "\x1b[H", "end": "\x1b[F", "insert": "\x1b[2~", "delete": "\x1b[3~",
@@ -424,6 +424,9 @@ def conversation_line(agent, row):
         else:
             return
     if role not in ("user", "assistant") or not isinstance(text, str) or not text.strip():
+        return
+    # Hide the launcher's ID-allocation turn, keeping the optional introduction visible.
+    if role == "user" and text.strip() in s.SETUP_GREETINGS:
         return
     if role == "user" and text.lstrip().startswith((
             "<environment_context>", "<permissions instructions>", "# AGENTS.md instructions",
@@ -863,7 +866,7 @@ class Bridge:
         if op == "launch":
             action = required(req, "action")
             agent = req.get("child", s.owner(row))
-            if action not in ("resume", "branch", "subtree", "fork", "independent", "merge") or agent not in s.AGENTS:
+            if action not in ("resume", *s.SHARED_KINDS, *s.WORKTREE_KINDS, "merge") or agent not in s.AGENTS:
                 raise Error("Unknown action or agent")
             return target(tabs.dispatch(action, dict(row, child_agent=agent)))
         if op == "reparent" and link:

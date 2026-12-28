@@ -54,6 +54,27 @@ public class SessionUiTest {
     void flushKeys(){
         Shadows.shadowOf(android.os.Looper.getMainLooper()).idleFor(25,java.util.concurrent.TimeUnit.MILLISECONDS);
     }
+    private void pickOption(int index,String expected){
+        android.app.AlertDialog dialog=org.robolectric.shadows.ShadowAlertDialog.getLatestAlertDialog();
+        ListView choices=dialog.getListView();
+        assertEquals(expected,choices.getItemAtPosition(index));
+        choices.performItemClick(choices.getAdapter().getView(index,null,choices),index,index);
+    }
+    @Test public void independentActionsKeepTheChosenContextAndAgent() throws Exception {
+        close();
+        TypingActivity phone=Robolectric.buildActivity(TypingActivity.class).create().get();
+        ui=phone;
+        for(int i=0;i<2;i++){
+            phone.chooseChild(pane);
+            pickOption(i+1,i==0?"Independent · no parent info":"Independent · with parent IDs");
+            pickOption(i,i==0?"Claude":"Codex");
+            JSONObject req=phone.sent.get(i);
+            assertEquals("launch",req.getString("op"));
+            assertEquals(i==0?"independent":"independent+ids",req.getString("action"));
+            assertEquals(i==0?"claude":"codex",req.getString("child"));
+            phone.reply=null;
+        }
+    }
     @Test public void terminalTypingOrdersImeAndToolbarEventsWithoutSubmittingDraft() throws Exception {
         TypingActivity phone=openTyping();
         assertEquals("live",ui.reader.requested);
